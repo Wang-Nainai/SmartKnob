@@ -1,5 +1,6 @@
 #include "app_state.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
 static const char *TAG = "app_state";
@@ -10,7 +11,11 @@ static portMUX_TYPE s_env_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint16_t s_co2 = 0;
 static volatile float s_temp = 0.0f;
 static volatile float s_rh = 0.0f;
-static volatile bool s_has_data = false;
+static bool s_has_data;
+static int64_t s_sample_us;
+/* 连续缺失约六个测量周期后不再当作实时数据。兼容自定义慢轮询。 */
+#define ENV_MAX_AGE_US ((CONFIG_SCD40_POLL_INTERVAL_MS > 10000) ? \
+                        3000LL * CONFIG_SCD40_POLL_INTERVAL_MS : 30000000LL)
 
 esp_err_t app_state_init(void)
 {
@@ -28,6 +33,7 @@ void app_state_set_env(uint16_t co2_ppm, float temperature_c, float humidity_pct
     s_co2 = co2_ppm;
     s_temp = temperature_c;
     s_rh = humidity_pct;
+    s_sample_us = esp_timer_get_time();
     s_has_data = true;
     portEXIT_CRITICAL(&s_env_mux);
 }
@@ -41,7 +47,7 @@ void app_state_get_env(app_env_t *env)
     env->co2_ppm = s_co2;
     env->temperature_c = s_temp;
     env->humidity_pct = s_rh;
-    env->has_data = s_has_data;
+    env->has_data = s_has_data && esp_timer_get_time() - s_sample_us < ENV_MAX_AGE_US;
     portEXIT_CRITICAL(&s_env_mux);
 }
 

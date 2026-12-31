@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "page_mgr.h"
+#include "panel_icons.h"
 #include "motor.h"
 #include "blehid.h"
 
@@ -8,15 +9,13 @@ LV_FONT_DECLARE(lv_font_montserrat_26);
 LV_FONT_DECLARE(lv_font_montserrat_48);
 LV_FONT_DECLARE(lv_font_msyh_16);
 
-/* NVS persistence helpers from smartknob_ui.c */
-bool ui_nvs_load_i32(const char *key, int32_t *out);
-bool ui_nvs_save_i32(const char *key, int32_t value);
+#include "smartknob_ui.h"
 
 /* ============================================================
  * S-Dial 电脑控制 (仿 X-Knob Surface Dial)
  * BLE HID 连接电脑, Windows 免驱。单击模式键循环四种本地模式:
- *   模式: 切歌 (默认) —— 旋转=下一首/上一首
- *   模式: 音量        —— 旋转=音量加减
+ *   模式: 切歌 —— 旋转=下一首/上一首
+ *   模式: 音量 (默认) —— 旋转=音量加减
  *   模式: 滚轮        —— 旋转=鼠标滚轮
  *   模式: 表盘        —— Windows 系统拨号盘 (Win10 1903+ 原生):
  *       旋转 = 系统语义(音量/滚动/媒体, 由 Windows 当前工具决定)
@@ -26,7 +25,7 @@ bool ui_nvs_save_i32(const char *key, int32_t value);
  * ============================================================ */
 
 typedef enum {
-    PC_MODE_TRACK = 0,    /* 旋转=切歌 (默认) */
+    PC_MODE_TRACK = 0,    /* 旋转=切歌 */
     PC_MODE_VOLUME,       /* 旋转=音量加减 */
     PC_MODE_SCROLL,       /* 旋转=鼠标滚轮 */
     PC_MODE_DIAL,         /* Surface Dial 原生 (Windows 系统拨号盘) */
@@ -36,8 +35,11 @@ typedef enum {
 typedef struct {
     pc_mode_t mode;
     lv_obj_t *label_ble;
+    lv_obj_t *tip;
     lv_obj_t *btn_mode;
     lv_obj_t *label_mode;
+    lv_obj_t *directions[2];
+    int lit;
     lv_obj_t *btn_play;
     lv_obj_t *label_play;
     lv_obj_t *btn_prev;
@@ -50,12 +52,7 @@ typedef struct {
 } pc_data_t;
 
 /* 模式标签(UTF-8) */
-static const char *PC_MODE_LABELS[PC_MODE_COUNT] = {
-    "\xE6\xA8\xA1\xE5\xBC\x8F\x3A \xE5\x88\x87\xE6\xAD\x8C",   /* 模式: 切歌 */
-    "\xE6\xA8\xA1\xE5\xBC\x8F\x3A \xE9\x9F\xB3\xE9\x87\x8F",   /* 模式: 音量 */
-    "\xE6\xA8\xA1\xE5\xBC\x8F\x3A \xE6\xBB\x9A\xE8\xBD\xAE",   /* 模式: 滚轮 */
-    "\xE6\xA8\xA1\xE5\xBC\x8F\x3A \xE8\xA1\xA8\xE7\x9B\x98",   /* 模式: 表盘 */
-};
+static const char *PC_MODE_LABELS[PC_MODE_COUNT] = {"切歌", "音量", "滚轮", "表盘"};
 
 static void pc_mode_refresh(pc_data_t *d);
 
@@ -74,12 +71,12 @@ static pc_mode_t pc_mode_get(void)
     if (ui_nvs_load_i32("pcdial_dial", &old) && old != 0) {
         return PC_MODE_DIAL;
     }
-    return PC_MODE_TRACK;
+    return PC_MODE_VOLUME;
 }
 
 static void pc_mode_save(pc_mode_t mode)
 {
-    ui_nvs_save_i32("pcdial_mode2", mode);
+    (void)ui_nvs_save_i32("pcdial_mode2", mode);
 }
 
 static void pc_ble_status_refresh(pc_data_t *d)
@@ -90,21 +87,39 @@ static void pc_ble_status_refresh(pc_data_t *d)
         return;
     }
     d->ble_state = state;
+    lv_opa_t opacity = conn ? LV_OPA_COVER : LV_OPA_50;
+    lv_obj_set_style_opa(d->btn_prev, opacity, 0);
+    lv_obj_set_style_opa(d->btn_play, opacity, 0);
+    lv_obj_set_style_opa(d->btn_next, opacity, 0);
+    for (int i=0; i<2; ++i) lv_obj_set_style_opa(d->directions[i], opacity, 0);
+    lv_label_set_text(d->tip, !conn ? "连接后可控制电脑" :
+                      d->mode == PC_MODE_DIAL ? "长按播放键打开表盘" : "点模式名切换");
     if (!conn) {
         d->pending_rot = 0;
     }
     if (conn) {
-        lv_label_set_text(d->label_ble, "\xE8\x93\x9D\xE7\x89\x99\x3A \xE5\xB7\xB2\xE8\xBF\x9E\xE6\x8E\xA5");
-        lv_obj_set_style_text_color(d->label_ble, lv_color_hex(XK_COLOR_GREEN), 0);
-    } else {
-        lv_label_set_text(d->label_ble, "\xE8\x93\x9D\xE7\x89\x99\x3A \xE6\x9C\xAA\xE8\xBF\x9E\xE6\x8E\xA5");
+        lv_label_set_text(d->label_ble, "蓝牙已连接");
         lv_obj_set_style_text_color(d->label_ble, lv_color_hex(XK_COLOR_GRAY), 0);
+    } else {
+        lv_label_set_text(d->label_ble, "蓝牙搜索 SmartKnob");
+        lv_obj_set_style_text_color(d->label_ble, lv_color_hex(XK_COLOR_FAINT), 0);
     }
 }
 
 static void pc_mode_refresh(pc_data_t *d)
 {
+    static const char *const icons[][2] = {
+        {LV_SYMBOL_PREV, LV_SYMBOL_NEXT}, {LV_SYMBOL_MINUS, LV_SYMBOL_PLUS},
+        {LV_SYMBOL_UP, LV_SYMBOL_DOWN}, {LV_SYMBOL_LEFT, LV_SYMBOL_RIGHT}
+    };
     lv_label_set_text(d->label_mode, PC_MODE_LABELS[d->mode]);
+    for (int i=0; i<2; ++i) {
+        lv_label_set_text(d->directions[i], icons[d->mode][i]);
+        lv_obj_set_style_text_color(d->directions[i], lv_color_hex(XK_COLOR_MEDIA), 0);
+    }
+    d->lit = 0;
+    if (d->tip && d->ble_state == 1)
+        lv_label_set_text(d->tip, d->mode == PC_MODE_DIAL ? "长按播放键打开表盘" : "点模式名切换");
 }
 
 /* 发送 pending 旋转量(30ms 合批窗口, 窗口内只允许一次发送)。
@@ -126,6 +141,12 @@ static void pc_send_pending(pc_data_t *d)
         return;   /* 窗口内延后, 不丢量 */
     }
     d->last_send_tick = now;
+    int dir = d->pending_rot > 0 ? 1 : -1;
+    if (d->lit != dir) {
+        lv_obj_set_style_text_color(d->directions[dir > 0], lv_color_hex(XK_COLOR_TEXT), 0);
+        lv_obj_set_style_text_color(d->directions[dir < 0], lv_color_hex(XK_COLOR_MEDIA), 0);
+        d->lit = dir;
+    }
     if (d->mode == PC_MODE_DIAL) {
         /* dial_rotate 内部限幅 ±36 格; 积压超过时分段发完, 不丢步 */
         while (d->pending_rot != 0) {
@@ -168,7 +189,12 @@ static void pc_send_pending(pc_data_t *d)
 
 static void pc_flush_timer_cb(lv_timer_t *t)
 {
-    pc_send_pending((pc_data_t *)lv_timer_get_user_data(t));
+    pc_data_t *d = lv_timer_get_user_data(t);
+    pc_send_pending(d);
+    if (d->lit && lv_tick_elaps(d->last_send_tick) >= 160) {
+        lv_obj_set_style_text_color(d->directions[d->lit > 0], lv_color_hex(XK_COLOR_MEDIA), 0);
+        d->lit = 0;
+    }
 }
 
 static void pc_apply_rotate(pc_data_t *d, int32_t steps)
@@ -180,35 +206,50 @@ static void pc_apply_rotate(pc_data_t *d, int32_t steps)
     pc_send_pending(d);
 }
 
-/* 页面回调统一入口防御: pop 动画回调销毁页面时 pm_delete_page 先 free
- * 页面数据再 lv_obj_delete, LVGL 删除对象树会广播 LV_EVENT_DELETE,
- * 此时 p->data 已为 NULL, 不得解引用 (BUG: 退出页面时触摸仍按着按钮,
- * 回调收到 DELETE 事件后读 NULL 崩溃) */
+/* 两侧符号是一步快捷键。只有中间文字区负责模式切换。 */
+static void pc_direction_cb(lv_event_t *e)
+{
+    pc_data_t *d = lv_event_get_user_data(e);
+    if (pm_busy() || !blehid_is_connected()) return;
+    int dir = lv_event_get_current_target(e) == d->directions[1] ? 1 : -1;
+    pc_apply_rotate(d, dir);
+    pm_shake();
+}
 
-/* 模式切换按钮: 单击循环 音量 -> 滚轮 -> 表盘 */
+/* 删除对象时也会广播事件，回调只处理交互事件。 */
+
+static void pc_select_mode(pc_data_t *d, pc_mode_t next)
+{
+    d->pending_rot = 0;
+    if (d->mode != next) {
+        d->mode = next;
+        pc_mode_save(next);
+        pc_mode_refresh(d);
+    }
+    pm_shake();
+}
+
+static void pg_pcdial_on_click(page_t *p, bool held)
+{
+    pc_data_t *d = p->data;
+    if (held) {
+        pc_select_mode(d, (d->mode + 1) % PC_MODE_COUNT);
+    } else if (blehid_is_connected()) {
+        blehid_consumer_send(HID_CONSUMER_PLAY_PAUSE);
+        pm_shake();
+    } else {
+        pc_ble_status_refresh(d);
+    }
+}
+
+/* 触屏模式键与旋钮长按共用切换逻辑，长按触屏模式键直达表盘。 */
 static void pc_mode_btn_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_DELETE) {
-        return;
-    }
-    lv_obj_t *obj = lv_event_get_current_target(e);
-    page_t *p = (page_t *)lv_obj_get_user_data(obj);
+    if (code != LV_EVENT_LONG_PRESSED && code != LV_EVENT_SHORT_CLICKED) return;
+    page_t *p = lv_obj_get_user_data(lv_event_get_current_target(e));
     pc_data_t *d = p->data;
-    if (code == LV_EVENT_LONG_PRESSED) {
-        /* 长按保留: 直接回到表盘模式(Windows 系统拨号盘) */
-        d->mode = PC_MODE_DIAL;
-        pc_mode_save(d->mode);
-        d->pending_rot = 0;
-        pc_mode_refresh(d);
-        pm_shake();
-    } else if (code == LV_EVENT_SHORT_CLICKED) {
-        d->mode = (d->mode + 1) % PC_MODE_COUNT;
-        pc_mode_save(d->mode);
-        d->pending_rot = 0;
-        pc_mode_refresh(d);
-        pm_shake();
-    }
+    pc_select_mode(d, code == LV_EVENT_LONG_PRESSED ? PC_MODE_DIAL : (d->mode + 1) % PC_MODE_COUNT);
 }
 
 /* 中央按钮:
@@ -229,7 +270,8 @@ static void pc_play_cb(lv_event_t *e)
         if (code == LV_EVENT_LONG_PRESSED) {
             d->dial_held = true;
             blehid_dial_button(true);
-        } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST ||
+                   (code == LV_EVENT_INDEV_RESET && d->dial_held)) {
             blehid_dial_button(false);
             bool held = d->dial_held;
             d->dial_held = false;
@@ -278,7 +320,9 @@ static lv_obj_t *pc_button_create(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_style_bg_color(btn, lv_color_hex(XK_COLOR_PANEL), 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(btn, 8, 0);
+    lv_obj_set_style_radius(btn, 21, 0);
+    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(btn, ui_tint(XK_COLOR_MEDIA, LV_OPA_30), LV_STATE_PRESSED);
     lv_obj_set_style_border_color(btn, lv_color_hex(XK_COLOR_BORDER), 0);
     lv_obj_set_style_border_width(btn, 1, 0);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
@@ -296,8 +340,7 @@ static lv_obj_t *pc_button_create(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
 
 static void pg_pcdial_create(page_t *p)
 {
-    pc_data_t *d = calloc(1, sizeof(pc_data_t));
-    p->data = d;
+    pc_data_t *d = p->data;
     d->mode = pc_mode_get();
     d->ble_state = -1;
     p->title = "S-Dial";
@@ -305,46 +348,46 @@ static void pg_pcdial_create(page_t *p)
     d->label_ble = lv_label_create(p->root);
     lv_obj_set_style_text_font(d->label_ble, &lv_font_msyh_16, 0);
     lv_obj_align(d->label_ble, LV_ALIGN_TOP_MID, 0, 30);
-    pc_ble_status_refresh(d);
 
-    d->btn_mode = pc_button_create(p->root, 50, 56, 140, 36,
-                                   "", pc_mode_btn_cb, p);
+    /* 模式区两侧标注逆/顺转含义，短暂高亮实际发送方向，不推测电脑音量。 */
+    d->btn_mode = pc_button_create(p->root, 12, 60, 216, 68, "", pc_mode_btn_cb, p);
+    lv_obj_set_style_bg_color(d->btn_mode, ui_tint(XK_COLOR_MEDIA, LV_OPA_20), 0);
     d->label_mode = lv_obj_get_child(d->btn_mode, 0);
+    lv_obj_set_style_text_font(d->label_mode, &sk_title, 0);
+    d->directions[0] = ui_text(d->btn_mode, &lv_font_montserrat_26, XK_COLOR_MEDIA, "", LV_ALIGN_LEFT_MID, 18, 0);
+    d->directions[1] = ui_text(d->btn_mode, &lv_font_montserrat_26, XK_COLOR_MEDIA, "", LV_ALIGN_RIGHT_MID, -18, 0);
+    for (int i=0; i<2; ++i) {
+        lv_obj_add_flag(d->directions[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(d->directions[i], 14);
+        lv_obj_add_event_cb(d->directions[i], pc_direction_cb, LV_EVENT_SHORT_CLICKED, d);
+    }
     pc_mode_refresh(d);
 
-    /* 中间播放区 (116px, 不遮挡上下文字) */
-    d->btn_play = lv_obj_create(p->root);
-    lv_obj_remove_style_all(d->btn_play);
-    lv_obj_set_size(d->btn_play, 116, 116);
-    lv_obj_align(d->btn_play, LV_ALIGN_CENTER, 0, 18);
-    lv_obj_set_style_bg_color(d->btn_play, lv_color_hex(XK_COLOR_PANEL), 0);
-    lv_obj_set_style_bg_opa(d->btn_play, LV_OPA_COVER, 0);
+    d->btn_prev = pc_button_create(p->root, 10, 155, 58, 60, LV_SYMBOL_PREV, pc_prev_cb, p);
+    d->btn_next = pc_button_create(p->root, 172, 155, 58, 60, LV_SYMBOL_NEXT, pc_next_cb, p);
+    d->btn_play = pc_button_create(p->root, 78, 143, 84, 84, LV_SYMBOL_PLAY LV_SYMBOL_PAUSE, pc_play_cb, p);
+    lv_obj_set_style_text_font(lv_obj_get_child(d->btn_prev, 0), &lv_font_montserrat_26, 0);
+    lv_obj_set_style_text_font(lv_obj_get_child(d->btn_next, 0), &lv_font_montserrat_26, 0);
     lv_obj_set_style_radius(d->btn_play, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_color(d->btn_play, lv_color_hex(XK_COLOR_ACCENT), 0);
-    lv_obj_set_style_border_width(d->btn_play, 2, 0);
-    lv_obj_set_user_data(d->btn_play, p);
-    lv_obj_add_event_cb(d->btn_play, pc_play_cb, LV_EVENT_ALL, NULL);
+    lv_obj_set_style_bg_color(d->btn_play, lv_color_hex(XK_COLOR_MEDIA), 0);
+    lv_obj_set_style_bg_color(d->btn_play, lv_color_hex(XK_COLOR_TEXT), LV_STATE_PRESSED);
+    d->label_play = lv_obj_get_child(d->btn_play, 0);
+    lv_obj_set_style_text_font(d->label_play, &lv_font_montserrat_26, 0);
+    lv_obj_set_style_text_letter_space(d->label_play, 3, 0);
+    lv_obj_set_style_text_color(d->label_play, lv_color_hex(XK_COLOR_BG), 0);
 
-    d->label_play = lv_label_create(d->btn_play);
-    lv_obj_set_style_text_color(d->label_play, lv_color_hex(XK_COLOR_TEXT), 0);
-    lv_obj_set_style_text_font(d->label_play, &lv_font_montserrat_48, 0);
-    lv_label_set_text(d->label_play, LV_SYMBOL_PLAY);
-    lv_obj_center(d->label_play);
-
-    /* 上一首 / 下一首 */
-    d->btn_prev = pc_button_create(p->root, 10, 246, 105, 40,
-                                   "\xE4\xB8\x8A\xE4\xB8\x80\xE9\xA6\x96", pc_prev_cb, p);
-    d->btn_next = pc_button_create(p->root, 125, 246, 105, 40,
-                                   "\xE4\xB8\x8B\xE4\xB8\x80\xE9\xA6\x96", pc_next_cb, p);
-
-    /* 配对提示 */
+    d->tip = ui_text(p->root, &lv_font_msyh_16, XK_COLOR_FAINT, "", LV_ALIGN_TOP_MID, 0, 235);
+    pc_ble_status_refresh(d);
     lv_obj_t *hint = lv_label_create(p->root);
-    lv_obj_set_style_text_color(hint, lv_color_hex(XK_COLOR_FAINT), 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(XK_COLOR_GRAY), 0);
     lv_obj_set_style_text_font(hint, &lv_font_msyh_16, 0);
-    /* 底部只够一行: 配对引导是首次使用最需要的信息,
-     * 模式切换由模式键自身标签展示 (单击循环即可见) */
-    lv_label_set_text(hint, "\xE7\x94\xB5\xE8\x84\x91\xE8\x93\x9D\xE7\x89\x99\xE6\x90\x9C\xE7\xB4\xA2 SmartKnob"); /* 电脑蓝牙搜索 SmartKnob */
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+#if CONFIG_KNOB_PRESS_ENABLE
+    lv_label_set_text(hint, "短按播放/暂停 · 长按切模式\n快速逆转 10 格返回");
+#else
+    lv_label_set_text(hint, "点按模式切换 · 快速逆转返回");
+#endif
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -7);
 
     lv_obj_remove_flag(p->root, LV_OBJ_FLAG_SCROLLABLE);
     /* 棘轮手感: 旋转一格一咔哒(齿轮感), 一格=一次音量/滚轮动作 */
@@ -358,6 +401,7 @@ static void pg_pcdial_destroy(page_t *p)
 {
     pc_data_t *d = p->data;
     if (d) {
+        if (d->dial_held) blehid_dial_button(false);
         if (d->flush_timer) {
             lv_timer_del(d->flush_timer);
         }
@@ -376,6 +420,8 @@ static void pg_pcdial_on_rotate(page_t *p, int32_t steps)
 
 static void pg_pcdial_on_back(page_t *p)
 {
+    pc_data_t *d = p->data;
+    d->pending_rot = 0;   /* 退场动画时不再补发媒体指令 */
     pm_pop();
 }
 
@@ -430,9 +476,11 @@ void pg_pcdial_gesture(lv_dir_t dir)
 }
 
 const page_ops_t pg_pcdial_ops = {
+    .data_size = sizeof(pc_data_t),
     .create = pg_pcdial_create,
     .destroy = pg_pcdial_destroy,
     .on_rotate = pg_pcdial_on_rotate,
+    .on_click = pg_pcdial_on_click,
     .on_back = pg_pcdial_on_back,
     .on_resume = pg_pcdial_on_resume,
     .on_tick = pg_pcdial_on_tick,

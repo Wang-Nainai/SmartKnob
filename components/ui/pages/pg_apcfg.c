@@ -20,7 +20,7 @@ static void pg_apcfg_create(page_t *p)
     lv_obj_t *title = lv_label_create(p->root);
     lv_obj_set_style_text_color(title, lv_color_hex(XK_COLOR_GRAY), 0);
     lv_obj_set_style_text_font(title, &lv_font_msyh_16, 0);
-    lv_label_set_text(title, "WiFi \xE6\x9C\xAA\xE8\xBF\x9E\xE6\x8E\xA5\xEF\xBC\x8C\xE5\xB7\xB2\xE5\xBC\x80\xE5\x90\xAF\xE9\x85\x8D\xE7\xBD\x91\xE7\x83\xAD\xE7\x82\xB9");
+    lv_label_set_text(title, "先连接热点，再扫码配网");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
 
     /* 二维码: 扫码直达管理页 */
@@ -29,8 +29,10 @@ static void pg_apcfg_create(page_t *p)
     wifi_ap_get_ip_str(ip, sizeof(ip));
     snprintf(url, sizeof(url), "http://%s", ip);
     lv_obj_t *qr = lv_qrcode_create(p->root);
-    lv_obj_set_size(qr, 150, 150);
-    lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 58);
+    lv_qrcode_set_size(qr, 150);
+    lv_obj_set_style_border_color(qr, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_width(qr, 12, 0);
+    lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, 62);
     lv_qrcode_set_dark_color(qr, lv_color_hex(0x000000));
     lv_qrcode_set_light_color(qr, lv_color_hex(0xFFFFFF));
     lv_qrcode_update(qr, url, strlen(url));
@@ -42,19 +44,19 @@ static void pg_apcfg_create(page_t *p)
     lv_obj_set_style_text_font(ap, &lv_font_msyh_16, 0);
     snprintf(buf, sizeof(buf), "\xE7\x83\xAD\xE7\x82\xB9\x3A %s", wifi_ap_get_ssid());
     lv_label_set_text(ap, buf);
-    lv_obj_align(ap, LV_ALIGN_TOP_MID, 0, 218);
+    lv_obj_align(ap, LV_ALIGN_TOP_MID, 0, 234);
 
     lv_obj_t *web = lv_label_create(p->root);
-    lv_obj_set_style_text_color(web, lv_color_hex(XK_COLOR_BLUE), 0);
+    lv_obj_set_style_text_color(web, lv_color_hex(XK_COLOR_SYSTEM), 0);
     lv_obj_set_style_text_font(web, &lv_font_montserrat_14, 0);
     lv_label_set_text(web, url);
-    lv_obj_align(web, LV_ALIGN_TOP_MID, 0, 246);
+    lv_obj_align(web, LV_ALIGN_TOP_MID, 0, 262);
 
     lv_obj_t *hint = lv_label_create(p->root);
     lv_obj_set_style_text_color(hint, lv_color_hex(XK_COLOR_FAINT), 0);
     lv_obj_set_style_text_font(hint, &lv_font_msyh_16, 0);
-    lv_label_set_text(hint, "\xE8\xBF\x9E\xE6\x8E\xA5\xE7\x83\xAD\xE7\x82\xB9\xE6\x89\xAB\xE7\xA0\x81\xE6\x94\xB9 WiFi\xEF\xBC\x8C\xE6\x88\x90\xE5\x8A\x9F\xE5\x90\x8E\xE8\x87\xAA\xE5\x8A\xA8\xE5\x85\xB3\xE9\x97\xAD");
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_label_set_text(hint, "连接成功后热点自动关闭");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -7);
 
     lv_obj_remove_flag(p->root, LV_OBJ_FLAG_SCROLLABLE);
 }

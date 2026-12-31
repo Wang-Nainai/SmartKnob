@@ -1,5 +1,13 @@
 # SmartKnob —— 基于 ESP32-S3 的联网力反馈智能旋钮
 
+## V2.0
+
+适配 R4.6 主板。主菜单按下旋钮进入，S-Dial 支持短按播放或暂停、长按切换模式和快速逆转返回。管理页支持 Home Assistant 绑定、状态回传和环境记录导出。
+
+[软件审计与测试方法](docs/SOFTWARE_AUDIT.md) · [硬件与软件架构](docs/ARCHITECTURE.md) · [问题记录](docs/BUGS.md)
+
+本版通过主机模拟与 ESP32-S3 构建验证，尚未完成整机带载测试。上电前请阅读审计报告中的台架测试说明。管理页仅限可信网络使用。
+
 > **English summary**: A networked haptic smart knob on ESP32-S3 — 13 BLDC+FOC detent modes
 > with an MT6701 encoder, LVGL 9.2 touch UI, BLE HID Surface Dial emulation for Windows
 > (track / volume / scroll / system dial modes), MQTT + Home Assistant, SCD40 environment
@@ -24,6 +32,7 @@
 | 触摸 | XPT2046 | 与 LCD 共用 SPI2（CS=14），四点校准 |
 | 电机 | BLDC 2804（7 极对） | SimpleFOC 3PWM / MCPWM，12V 供电、限幅 5V |
 | 编码器 | MT6701 | ABZ 增量模式，A=GPIO7，B=GPIO4，PPR=1024 (CPR=4096) |
+| 旋钮按压（R4.6） | SW3、SW4、SW5 并联 | GPIO42，低电平有效，R24 上拉 |
 | 环境传感器 | SCD40（CO2/温/湿） | I2C0 @100kHz（SDA=5，SCL=6） |
 | 指示灯 | WS2812 单颗 | RMT，GPIO48 |
 | 网络 | WiFi STA + MQTT(HA) + Web 配置/OTA | — |
@@ -34,16 +43,19 @@
 
 - **13 种力反馈手感模式**（无边界/边界/多圈/开关/自动回中/精细/粗略/磁性档位/回中带制动/调节器），SimpleFOC 力反馈算法（snap point、endstop、死区、怠速漂移校正）
 - **S-Dial 电脑控制**（BLE HID，Windows 10 1903+ 原生 Surface Dial 协议 + 媒体键兼容模式）：
-  - 切歌（默认）/音量/滚轮/表盘四种模式，单击模式键循环切换
+  - 首次使用默认音量，之后记住上次选择。长按旋钮 0.65 秒或点按屏幕模式键，按音量 → 滚轮 → 表盘 → 切歌循环切换
   - 表盘模式：旋转由 Windows 系统拨号盘处理，长按中央弹系统圆盘菜单
   - 中央短按 = 播放/暂停，上一首/下一首恒可用，触摸手势横滑音量、竖滑滚轮
-- **LVGL 9.2 页面系统**（X-Knob 风格三副本无限循环列表/Apple 风格全屏表盘）
+- **LVGL 9.2 页面系统**（居中放大焦点，按功能区分灯光开关、空调调节、媒体控制和手感表盘）
 - **Home Assistant**：MQTT Discovery（传感器 + 设备自动化触发器 + level 通道），
-  设备槽位（灯/空调等，最多 6 个）通过 Web 表单自由配置
+  在网页“家居”里管理灯和空调（最多 6 台）。点“绑定与测试”即可复制单台自动化，或下载专属蓝图，保存至 HA 后测试双向状态回传
 - **环境监测**：SCD40 CO2/温湿度，设备端 2 小时趋势图 + Web 24 小时趋势 + HA 状态
-- **Web 管理台**：WiFi/MQTT/HA 设备配置（NVS 持久化）、实时状态、OTA、恢复出厂
+- **Web 管理台**：[五页管理台](docs/ARCHITECTURE.md#16-webcfg)，含手感与蓝牙遥控、环境曲线与 Excel / CSV 导出、Wi-Fi/MQTT 配置、[家居绑定与测试](docs/ARCHITECTURE.md#161-apiset)、OTA 和网页配置清除。限可信隔离网络。
 - **BLE HID Surface Dial 协议**：Windows 免驱识别（Rudimentary Dial），支持系统圆盘菜单
-- 交互：旋转=浏览/调节（力反馈棘轮），触摸=确认/返回；快速逆时针甩动=返回（页面白名单）
+- 主菜单旋转选中，按下旋钮立即进入高亮项，触摸仍可直接进入。返回时保留焦点。SW3、SW4、SW5 共同构成一个按键。
+- 家居列表点选设备。灯光可点开关或旋转控制。空调右上角为电源，点温度区或风速标题后旋转，风速档位也能直接点选。青色边框表示当前旋钮控制的项目。未同步的数值显示为 -- 或不高亮档位。
+- 编辑设置时按下旋钮撤销本次预览，点按编辑区保存。家居控制和工厂触摸测试先退到各自的列表。手感测试中快速旋转用于体验手感，按旋钮或横滑返回。
+- S-Dial 短按旋钮播放/暂停，长按切换模式。快速连续逆时针转 10 格（350 ms 内）返回主菜单，也可以点左上角。普通逆转停顿约 100 ms 后发送，避免退出时误操作电脑。按住屏幕中央键操作 Windows 表盘时不触发甩动返回。
 - 屏幕亮度/自动熄屏（NVS 持久化）+ 工厂测试页
 
 ## 注意
@@ -64,7 +76,7 @@ components/
   motor/       电机控制任务 + 力反馈引擎（SimpleFOC + MT6701，独占 core1）
   display/     ST7789 + XPT2046 + LVGL 移植层
   ui/          页面系统（smartknob_ui + pages/，page_mgr 生命周期管理）
-  input/       旋钮输入（Motor 快照 → 事件队列）
+  input/       旋钮输入（Motor 快照、按压去抖 → 事件队列）
   blehid/      BLE HID（Surface Dial + Consumer + Mouse）
   mqtt_ha/     Home Assistant MQTT（发现/动作/level 通道）
   hass_cfg/    HA 设备槽位配置解析（Web 表单 → NVS）
@@ -108,6 +120,7 @@ idf.py -p COMx flash monitor
 
 ## 配置
 
+- R4.6 默认启用 `CONFIG_KNOB_PRESS_ENABLE`。旧硬件若将 GPIO42 用于其他功能，在 `menuconfig → Knob Input` 中关闭此项。
 - WiFi / MQTT / HA 设备：设备开机后通过 Web 管理页（`http://<设备IP>`，
   配网模式 `192.168.4.1`）写入 NVS，**凭据不提交到仓库**（`sdkconfig` 已被
   `.gitignore` 排除，`sdkconfig.defaults` 无敏感默认值）。
@@ -118,6 +131,7 @@ idf.py -p COMx flash monitor
 
 ## 文档
 
+- [R4.6 软件审计和样机验收清单](docs/SOFTWARE_AUDIT.md) —— 包含已修复问题、未验证风险、主机回归及首测边界
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) —— 软件架构、任务/数据流、
   校准与 NVS 设计、防回退规则（改代码前先读）
 - [`docs/BUGS.md`](docs/BUGS.md) —— 历史 Bug 记录、根因、回归防护、硬件实测清单

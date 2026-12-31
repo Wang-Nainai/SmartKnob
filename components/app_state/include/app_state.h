@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_err.h"
@@ -15,7 +16,7 @@ typedef struct {
     uint16_t co2_ppm;
     float temperature_c;
     float humidity_pct;
-    bool has_data;
+    bool has_data;   /* 未采样或已过期为 false，数值保留最后一次读数 */
 } app_env_t;
 
 esp_err_t app_state_init(void);

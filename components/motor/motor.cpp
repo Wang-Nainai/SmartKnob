@@ -1,4 +1,5 @@
 #include "motor.h"
+#include <atomic>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -37,16 +38,19 @@ typedef enum {
     MOTOR_CMD_DISABLE,         /* 紧急停: move(0) 并暂停力反馈 */
 } motor_cmd_type_t;
 
-typedef struct {
+typedef struct motor_cmd_t {
     motor_cmd_type_t type;
     int32_t a1;
     int32_t a2;
     int32_t a3;
     int32_t a4;
+    uint32_t epoch = 0;
 } motor_cmd_t;
 
 #define MOTOR_CMD_QUEUE_LEN 8
 static QueueHandle_t s_cmd_queue = NULL;
+/* 停机请求独立于有限队列。早于请求的模式命令即便迟到也不能重新使能。 */
+static std::atomic<uint32_t> s_stop_epoch{0};
 
 /* ---------------- 硬件对象（仅 motor_task 访问） ---------------- */
 
@@ -237,7 +241,7 @@ static int shake_delay = 0;
 static bool shake_active = false;   /* 供命令去重: 正在抖 或 队列已有 SHAKE */
 
 /* 急停开关: motor_disable() 后暂停力反馈与抖动, 直到下一次模式切换 */
-static bool motor_control_enabled = true;
+static std::atomic<bool> motor_control_enabled{true};
 
 static void (*position_cb)(int32_t position, void *ctx) = NULL;
 static void *position_cb_ctx = NULL;
@@ -253,6 +257,11 @@ static float CLAMP(float value, float low, float high)
 bool motor_is_ready(void)
 {
     return snap_ready;
+}
+
+bool motor_feedback_enabled(void)
+{
+    return snap_ready && motor_control_enabled.load();
 }
 
 int32_t motor_get_position(void)
@@ -280,6 +289,12 @@ int motor_get_mode_count(void)
     return MOTOR_MODE_COUNT;
 }
 
+float motor_mode_step_deg(int mode)
+{
+    if (mode < 0 || mode >= MOTOR_MODE_COUNT) return 0;
+    return knob_configs[mode].position_width_radians * 180.0f / _PI;
+}
+
 const char *motor_mode_name(int mode)
 {
     if (mode < 0 || mode >= MOTOR_MODE_COUNT) {
@@ -292,6 +307,7 @@ const char *motor_mode_name(int mode)
 
 static void post_cmd(motor_cmd_t cmd)
 {
+    cmd.epoch = s_stop_epoch.load();
     if (!s_cmd_queue) {
         return;
     }
@@ -562,9 +578,10 @@ static void motor_cal_save(int8_t dir)
         return;
     }
     motor_cal_t c = { .magic = MOTOR_CAL_MAGIC, .ver = MOTOR_CAL_VER, .dir = dir };
-    if (nvs_set_blob(h, "cal", &c, sizeof(c)) == ESP_OK) {
-        nvs_commit(h);
+    if (nvs_set_blob(h, "cal", &c, sizeof(c)) == ESP_OK && nvs_commit(h) == ESP_OK) {
         ESP_LOGI(TAG, "FOC direction saved to NVS: %d", dir);
+    } else {
+        ESP_LOGE(TAG, "FOC direction not saved");
     }
     nvs_close(h);
 }
@@ -584,15 +601,28 @@ static int8_t motor_cal_legacy_dir(void)
     return (ok && (dir == 1 || dir == -1)) ? dir : 0;
 }
 
-void motor_clear_calibration(void)
+bool motor_clear_calibration(void)
 {
     nvs_handle_t h;
-    if (nvs_open(MOTOR_CAL_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-        ESP_LOGW(TAG, "FOC calibration cleared, will recalibrate on next boot");
+    if (nvs_open(MOTOR_CAL_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    bool ok = nvs_erase_all(h) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    if (ok) ESP_LOGW(TAG, "FOC calibration cleared, will recalibrate on next boot");
+    return ok;
+}
+
+/* 仅由 motor_task 调用。先使旧命令失效，再允许处理停机后的新模式。 */
+static uint32_t apply_pending_stop()
+{
+    static uint32_t applied = 0;
+    const uint32_t requested = s_stop_epoch.load();
+    if (requested != applied) {
+        applied = requested;
+        motor_cmd_t stop = {};
+        stop.type = MOTOR_CMD_DISABLE;
+        process_command(&stop);
     }
+    return applied;
 }
 
 /* ---------------- 电机主任务（唯一允许触碰 BLDC 硬件的任务） ---------------- */
@@ -604,17 +634,23 @@ static void motor_task(void *pvParameters)
     while (1) {
         /* 1. 排空命令队列（非阻塞） */
         motor_cmd_t cmd;
-        while (xQueueReceive(s_cmd_queue, &cmd, 0) == pdTRUE) {
-            process_command(&cmd);
+        for (int i = 0; i < MOTOR_CMD_QUEUE_LEN && xQueueReceive(s_cmd_queue, &cmd, 0) == pdTRUE; i++) {
+            if (cmd.epoch == apply_pending_stop()) {
+                process_command(&cmd);
+            }
         }
+        apply_pending_stop();
 
-        /* 2. FOC 电流环: 每周期都必须执行 */
+        /* 2. FOC 更新，当前为电压控制 */
         motor.loopFOC();
 
         /* 3. 抖动状态机 或 力反馈算法（互斥, 不并行） */
         if (!motor_control_enabled) {
-            /* 急停状态: loopFOC 已执行, 但不施加任何目标力矩 */
+            motor.move(0);  /* 保持角度、速度更新，恢复时按当前轴角建基准 */
         } else if (shake_state != SHAKE_IDLE) {
+            /* SimpleFOC 在 move() 更新 shaft_velocity，单独 loopFOC() 不更新。
+             * 沿用本段目标，避免整个脉冲期间检查的都是启动时的速度。 */
+            motor.move();
             /* 用户在脉冲期间快转: 立即中止, 与 start_shake 的高速抑制
              * 语义一致, 避免持续对抗手感 (速度门控此前只在启动时判一次) */
             if (fabsf(motor.shaft_velocity) > 15.0f) {
@@ -692,7 +728,10 @@ esp_err_t motor_init(void)
     }
 
     driver.voltage_power_supply = CONFIG_MOTOR_VOLTAGE_SUPPLY;
-    driver.init();
+    if (!driver.init() || !driver.initialized) {
+        ESP_LOGE(TAG, "PWM driver init failed");
+        return ESP_ERR_INVALID_STATE;
+    }
     motor.linkDriver(&driver);
 
     motor.foc_modulation = FOCModulationType::SpaceVectorPWM;
@@ -706,6 +745,7 @@ esp_err_t motor_init(void)
     motor.velocity_limit = 10;
 
     if (!motor.init()) {
+        motor.disable();
         ESP_LOGE(TAG, "motor init failed");
         return ESP_ERR_INVALID_STATE;
     }
@@ -724,6 +764,7 @@ esp_err_t motor_init(void)
     if (cal_dir != 0) {
         motor.sensor_direction = (Direction)cal_dir;
         if (!motor.initFOC()) {
+            motor.disable();
             ESP_LOGE(TAG, "initFOC failed (saved dir=%d)", cal_dir);
             return ESP_ERR_INVALID_STATE;
         }
@@ -731,6 +772,7 @@ esp_err_t motor_init(void)
                  cal_dir, motor.zero_electric_angle);
     } else {
         if (!motor.initFOC()) {
+            motor.disable();
             ESP_LOGE(TAG, "initFOC failed: sensor not responding, check MT6701 wiring");
             return ESP_ERR_INVALID_STATE;
         }
@@ -740,8 +782,10 @@ esp_err_t motor_init(void)
             motor.pp_check_result) {
             motor_cal_save((int8_t)motor.sensor_direction);
         } else {
-            ESP_LOGW(TAG, "direction detection unreliable (pp_check=%d), not saved - will recalibrate next boot",
+            motor.disable();
+            ESP_LOGE(TAG, "direction detection unreliable (pp_check=%d), disabled until next boot",
                      (int)motor.pp_check_result);
+            return ESP_ERR_INVALID_STATE;
         }
     }
 
@@ -750,18 +794,24 @@ esp_err_t motor_init(void)
     snap_position = 0;
     snap_mode = MOTOR_MODE_COARSE_STRONG_DETENTS;
     snap_angle_offset_deg = 0.0f;
-    snap_ready = true;
-    ESP_LOGI(TAG, "motor ready, angle=%.2f", motor.shaft_angle);
 
     /* 命令队列必须在任务启动前创建 */
     s_cmd_queue = xQueueCreate(MOTOR_CMD_QUEUE_LEN, sizeof(motor_cmd_t));
     if (!s_cmd_queue) {
         ESP_LOGE(TAG, "failed to create cmd queue");
-        snap_ready = false;
+        motor.disable();
         return ESP_ERR_NO_MEM;
     }
 
-    xTaskCreatePinnedToCore(motor_task, "motor", 4096, NULL, 2, NULL, CONFIG_MOTOR_TASK_CORE);
+    if (xTaskCreatePinnedToCore(motor_task, "motor", 4096, NULL, 2, NULL, CONFIG_MOTOR_TASK_CORE) != pdPASS) {
+        motor.disable();
+        vQueueDelete(s_cmd_queue);
+        s_cmd_queue = NULL;
+        ESP_LOGE(TAG, "Motor task creation failed");
+        return ESP_ERR_NO_MEM;
+    }
+    snap_ready = true;
+    ESP_LOGI(TAG, "motor task ready");
     return ESP_OK;
 }
 
@@ -811,11 +861,5 @@ void motor_shake(int strength, int delay_ms)
 
 void motor_disable(void)
 {
-    motor_cmd_t cmd = { .type = MOTOR_CMD_DISABLE, .a1 = 0, .a2 = 0, .a3 = 0, .a4 = 0 };
-    /* 紧急停是安全命令: 插队发送(队首), 不得排在积压的力反馈命令之后;
-     * 队满时插队会挤掉最旧的一条普通命令, 可接受 */
-    if (!s_cmd_queue ||
-        xQueueSendToFront(s_cmd_queue, &cmd, pdMS_TO_TICKS(20)) != pdTRUE) {
-        ESP_LOGW(TAG, "motor disable enqueue failed (queue full)");
-    }
+    s_stop_epoch.fetch_add(1);
 }

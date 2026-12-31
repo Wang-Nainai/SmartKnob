@@ -19,6 +19,8 @@ esp_err_t display_touch_cal_save(const float m[6]);
 /* Backlight PWM brightness, 0-100 percent (0 = screen off) */
 void display_set_brightness(int percent);
 int display_get_brightness(void);
+/* Preview without changing the saved value exposed to Web. Negative cancels. */
+void display_preview_brightness(int percent);
 /* Call on any user interaction (knob rotation) to wake screen / reset timeout */
 void display_notify_activity(void);
 /* Auto screen-off timeout in seconds (0 = never off) */

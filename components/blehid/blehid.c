@@ -115,6 +115,7 @@ static const uint8_t s_report_map[] = {
 /* ---------------- 状态 ---------------- */
 static bool s_inited = false;
 static volatile bool s_connected = false;
+static volatile bool s_dial_down;
 static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own_addr_type = 0;
 
@@ -183,6 +184,7 @@ static int proto_mode_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ct
     if (mode != proto_mode_val) {
         ESP_LOGW(TAG, "protocol mode switch: %u -> %u (%s)", proto_mode_val, mode,
                  mode == 0 ? "BOOT" : "report");
+        s_dial_down = false;
         proto_mode_val = mode;
     }
     return 0;
@@ -312,8 +314,10 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "CONNECT: status=%d handle=%d", event->connect.status,
                  event->connect.conn_handle);
         if (event->connect.status == 0) {
-            s_connected = true;
             s_conn_handle = event->connect.conn_handle;
+            s_dial_down = false;
+            proto_mode_val = 1;
+            s_connected = true;
             /* 主动请求更宽松的连接参数: Windows 默认 7.5ms 连接间隔
              * 会高频占用空口, coex 下把 WiFi 出方向挤到几乎瘫痪
              * (网页打不开, 实测)。30-45ms + 从机延迟 2 对 HID 完全够用 */
@@ -368,7 +372,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         int r = event->subscribe.reason;
         ESP_LOGI(TAG, "SUBSCRIBE: %s handle=%d cur=%d prev=%d reason=%s",
                  what, event->subscribe.attr_handle, event->subscribe.cur_notify,
-                 event->subscribe.prev_notify, reasons[r < 1 || r > 3 ? 0 : r - 1]);
+                 event->subscribe.prev_notify, reasons[r < 1 || r > 3 ? 0 : r]);
         return 0;
     }
     case BLE_GAP_EVENT_MTU:
@@ -446,6 +450,9 @@ static void on_sync(void)
 
 static void on_reset(int reason)
 {
+    s_connected = false;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_dial_down = false;
     ESP_LOGW(TAG, "host reset, reason=%d", reason);
 }
 
@@ -494,6 +501,7 @@ void blehid_disconnect(void)
 
 void blehid_unpair_all(void)
 {
+    if (!s_inited) return;
     /* 先断开当前连接(否则加密链路悬在旧密钥上), 再逐个删除绑定 */
     blehid_disconnect();
     while (ble_gap_unpair_oldest_peer() == 0) {
@@ -542,7 +550,7 @@ void blehid_dial_rotate(int steps)
     steps *= 100;
     /* 15-bit 有符号补码 */
     uint16_t rot = (uint16_t)(steps & 0x7FFF);
-    uint8_t report[3] = { 0x02,                      /* Touch=1, Button1=0 */
+    uint8_t report[3] = { s_dial_down ? 0x03 : 0x02,  /* 旋转时保持实际按键状态 */
                           (uint8_t)(rot & 0xFF),
                           (uint8_t)((rot >> 8) & 0x7F) };
     notify(h_dial_report, report, 3);
@@ -554,6 +562,7 @@ void blehid_dial_button(bool down)
         return;
     }
     /* bit0=Button1 按下; bit1=Touch 保持 1; rot=0 */
+    s_dial_down = down;
     uint8_t btn_byte = down ? 0x03 : 0x02;
     uint8_t report[3] = { btn_byte, 0x00, 0x00 };
     notify(h_dial_report, report, 3);

@@ -1,4 +1,5 @@
 ﻿#include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include "page_mgr.h"
 #include "motor.h"
@@ -41,12 +42,15 @@ static void sysinfo_update(sysinfo_data_t *d)
     lv_label_set_text(d->val[0], buf);
 
     char ip[16];
-    wifi_get_ip_str(ip, sizeof(ip));
-    lv_label_set_text(d->val[1], ip);
+    if (wifi_is_connected()) wifi_get_ip_str(ip, sizeof(ip));
+    else if (wifi_ap_is_active()) wifi_ap_get_ip_str(ip, sizeof(ip));
+    else ip[0] = 0;
+    bool valid = ip[0] && strcmp(ip, "0.0.0.0");
+    lv_label_set_text(d->val[1], valid ? ip : "--");
 
     bool m = mqtt_ha_is_connected();
     lv_label_set_text(d->val[2], m ? "ON" : "OFF");
-    lv_obj_set_style_text_color(d->val[2], lv_color_hex(m ? XK_COLOR_GREEN : XK_COLOR_FAINT), 0);
+    lv_obj_set_style_text_color(d->val[2], lv_color_hex(m ? XK_COLOR_OK : XK_COLOR_FAINT), 0);
 
     snprintf(buf, sizeof(buf), "%u d %02u h", (unsigned)(uptime_s / 86400),
              (unsigned)((uptime_s % 86400) / 3600));
@@ -60,45 +64,39 @@ static void sysinfo_update(sysinfo_data_t *d)
         lv_label_set_text(d->val[4], buf);
     }
 
-    snprintf(buf, sizeof(buf), "%s %s", app->date, app->time);
+    snprintf(buf, sizeof(buf), "%s %.5s", app->date, app->time);
     lv_label_set_text(d->val[5], buf);
 
     snprintf(buf, sizeof(buf), "http://%s", ip);
-    lv_label_set_text(d->val[6], buf);
+    lv_label_set_text(d->val[6], valid ? buf : "--");
 }
 
 static void pg_sysinfo_create(page_t *p)
 {
-    sysinfo_data_t *d = calloc(1, sizeof(sysinfo_data_t));
-    p->data = d;
+    sysinfo_data_t *d = p->data;
     p->title = "\xE7\xB3\xBB\xE7\xBB\x9F";
 
     static const char *labels[SYSINFO_ROWS] = {
-        "VERSION",
-        "IP",
-        "MQTT",
-        "UPTIME",
-        "SLEEP",
-        "BUILD",
-        "WEB CFG",
-        "\xE5\xB7\xA5\xE5\x8E\x82\xE6\xB5\x8B\xE8\xAF\x95",  /* 工厂测试 */
+        "版本", "地址", "MQTT", "运行", "熄屏", "构建", "管理", "工厂测试",
     };
     /* 行距收紧: 8 行全部放下, 值列限宽+小字体防长字段叠加 */
-    static const int ys[SYSINFO_ROWS] = { 30, 63, 96, 129, 162, 195, 228, 264 };
+    static const int ys[SYSINFO_ROWS] = { 30, 63, 96, 129, 162, 195, 228, 269 };
 
+    ui_block(p->root, 10, 255, 220, 50, 16, XK_COLOR_PANEL);
+    ui_text(p->root, &lv_font_montserrat_14, XK_COLOR_SYSTEM, LV_SYMBOL_RIGHT, LV_ALIGN_TOP_RIGHT, -24, 272);
     for (int i = 0; i < SYSINFO_ROWS; i++) {
         lv_obj_t *l = lv_label_create(p->root);
         lv_obj_set_style_text_color(l, lv_color_hex(XK_COLOR_GRAY), 0);
         lv_obj_set_style_text_font(l, &lv_font_msyh_16, 0);
         lv_label_set_text(l, labels[i]);
-        lv_obj_align(l, LV_ALIGN_TOP_LEFT, 14, ys[i]);
+        lv_obj_align(l, LV_ALIGN_TOP_LEFT, i == 7 ? 24 : 14, ys[i]);
 
         lv_obj_t *v = lv_label_create(p->root);
         lv_obj_set_style_text_color(v, lv_color_hex(XK_COLOR_TEXT), 0);
         lv_obj_set_style_text_font(v, &lv_font_montserrat_12, 0);
         lv_label_set_text(v, "");
         lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(v, 118);
+        lv_obj_set_size(v, 166, 18);
         lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -14, ys[i] + 2);
         d->val[i] = v;
@@ -107,8 +105,8 @@ static void pg_sysinfo_create(page_t *p)
     /* 工厂测试入口: 整行可触摸 */
     lv_obj_t *entry = lv_obj_create(p->root);
     lv_obj_remove_style_all(entry);
-    lv_obj_set_size(entry, 240, 30);
-    lv_obj_set_pos(entry, 0, ys[7] - 4);
+    lv_obj_set_size(entry, 220, 50);
+    lv_obj_set_pos(entry, 10, 255);
     lv_obj_add_flag(entry, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(entry, sysinfo_factory_cb, LV_EVENT_CLICKED, NULL);
 
@@ -146,6 +144,7 @@ static void pg_sysinfo_on_tick(page_t *p)
 }
 
 const page_ops_t pg_sysinfo_ops = {
+    .data_size = sizeof(sysinfo_data_t),
     .create = pg_sysinfo_create,
     .destroy = pg_sysinfo_destroy,
     .on_rotate = pg_sysinfo_on_rotate,

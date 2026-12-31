@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#e6ecf2">
+<link rel="icon" href="data:,">
+<title>SmartKnob · 设备概览</title>
+<style>/* style.css */</style>
+</head>
+<body>
+<header><div class="wrap">
+  <strong class="brand"><svg aria-hidden="true" width="35" height="35" viewBox="0 0 36 36" fill="none" stroke="#1668ef" stroke-linecap="round"><path d="M10 30a14.5 14.5 0 1 1 16 0" stroke-width="4"/><circle cx="18" cy="18" r="7.8" stroke-width="3"/><path d="m18 18 6-9" stroke-width="3.5"/></svg>SmartKnob</strong>
+  <nav aria-label="主导航">
+    <a href="#home"><i data-icon="grid"></i>概览</a>
+    <a href="#controls"><i data-icon="sliders"></i>控制</a>
+    <a href="#living"><i data-icon="house"></i>家居</a>
+    <a href="#network"><i data-icon="wifi"></i>连接</a>
+    <a href="#system"><i data-icon="chip"></i>系统</a>
+  </nav>
+  <div class="line"><span id="live" class="state" role="status">连接中</span><button id="sync" title="刷新数据" aria-label="刷新数据"><i data-icon="refresh"></i></button></div>
+</div></header>
+<main class="wrap">
+  <div class="title">
+    <h1 id="title">设备概览</h1>
+    <div class="links">
+      <a href="#network"><i data-icon="wifi"></i>Wi-Fi <span id="wifi">—</span></a>
+      <a href="#network"><i data-icon="cloud"></i>MQTT <span id="mqtt">—</span></a>
+      <a href="#controls"><i data-icon="ble"></i>蓝牙 <span id="ble">—</span></a>
+    </div>
+  </div>
+  <div id="notice" role="status" hidden></div>
+  <div id="hotspot" hidden><span id="aptext"></span> <a href="#network">去配网 →</a></div>
+
+  <div class="cols" id="quick">
+    <section class="motor">
+      <div class="dial" aria-hidden="true"><div class="ticks"></div><div class="wheel"><div id="marker"></div></div></div>
+      <div class="dialinfo">
+        <div class="line"><h2>旋钮手感</h2><span id="motor" class="state">读取中</span></div>
+        <strong id="mode">—</strong>
+        <p>当前档位 <b id="position">—</b></p>
+        <a class="btn primary" href="#controls">调节手感 <i data-icon="right"></i></a>
+      </div>
+    </section>
+    <section>
+      <div class="bar"><h2><i data-icon="monitor"></i>屏幕显示</h2><span class="hint">自动保存</span></div>
+      <div class="slider"><label for="brightness"><i data-icon="sun"></i>屏幕亮度</label><output for="brightness" id="lightval">—</output></div>
+      <input type="range" id="brightness" min="10" max="100" aria-label="亮度百分比" disabled>
+      <div class="slider"><label for="timeout"><i data-icon="moon"></i>自动熄屏</label><output for="timeout" id="timeval">—</output></div>
+      <input type="range" id="timeout" min="0" max="30" aria-label="熄屏分钟数，0 为常亮" disabled>
+    </section>
+  </div>
+
+  <section id="page-home">
+    <div class="bar">
+      <h2><i data-icon="chart"></i>环境监测</h2>
+      <div class="line"><div class="seg" aria-label="历史范围">
+        <button data-hours="1">1 小时</button><button data-hours="6">6 小时</button><button data-hours="24" aria-pressed="true">24 小时</button>
+      </div>
+      <button id="export" title="导出环境记录" aria-label="导出环境记录" disabled><i data-icon="download"></i><span>导出</span></button></div>
+    </div>
+    <dialog id="exportDialog" aria-labelledby="exportTitle">
+      <div class="bar"><h2 id="exportTitle">导出环境记录</h2><button id="closeExport" aria-label="关闭">✕</button></div>
+      <p id="exportInfo"></p><p>每条记录包括本地日期和时间、二氧化碳、温度及相对湿度。</p>
+      <div class="actions"><button id="xlsx" class="primary">Excel 工作簿</button><button id="csv">CSV 文件</button></div>
+    </dialog>
+    <div class="env">
+      <div class="metrics">
+        <button data-metric="co2" aria-pressed="true"><i data-icon="air"></i><span>二氧化碳</span><strong id="co2">—</strong><small>ppm</small></button>
+        <button data-metric="temp"><i data-icon="temp"></i><span>温度</span><strong id="temp">—</strong><small>°C</small></button>
+        <button data-metric="rh"><i data-icon="drop"></i><span>相对湿度</span><strong id="rh">—</strong><small>%</small></button>
+      </div>
+      <div class="plot">
+        <div id="stats"></div>
+        <div class="canvas"><canvas id="graph" aria-describedby="tip" aria-label="环境历史曲线"></canvas><span id="empty">正在读取历史…</span><span id="tip" role="status" hidden></span></div>
+        <div id="caption" class="hint"></div>
+      </div>
+    </div>
+    <p id="sensor" hidden>暂无有效读数，等待传感器更新。</p>
+  </section>
+
+  <div id="page-controls" class="cols" hidden>
+    <div class="stack">
+      <section>
+        <div class="bar"><h2><i data-icon="sliders"></i>力反馈</h2><span id="feedback" class="state">—</span></div>
+        <p id="currentMode"></p>
+        <label for="mmode">手感模式</label><select id="mmode"></select>
+        <p id="desc"></p>
+        <div class="actions"><button class="primary" id="apply">应用模式</button><button id="shake">振动测试</button><button class="red" id="stop">暂停力反馈</button></div>
+        <p>应用后档位重置。暂停后，切换模式或设备页面可能重新开启力反馈。</p>
+      </section>
+      <section>
+        <h2><i data-icon="sun"></i>指示灯</h2>
+        <div class="actions"><input aria-label="选择颜色" type="color" id="color" value="#286df4"><input aria-label="六位十六进制颜色" id="hex" spellcheck="false" maxlength="6" value="286DF4"><button id="paint">应用颜色</button><button id="off">关灯</button></div>
+        <p>可选择颜色或输入色值。设备状态变化时会覆盖手动设置。</p>
+      </section>
+    </div>
+    <section>
+      <div class="bar"><h2><i data-icon="ble"></i>S-Dial 遥控</h2><span id="computer" class="state">—</span></div>
+      <p id="pair"></p>
+      <div class="remote">
+        <button data-hid="prev"><i data-icon="prev"></i>上一首</button><button data-hid="play"><i data-icon="play"></i>播放 / 暂停</button><button data-hid="next"><i data-icon="next"></i>下一首</button>
+        <button data-hid="vol_dn"><i data-icon="quieter"></i>降低音量</button><button data-hid="mute"><i data-icon="mute"></i>静音切换</button><button data-hid="vol_up"><i data-icon="louder"></i>提高音量</button>
+      </div>
+      <div class="actions"><button data-hid="scr_up"><i data-icon="up"></i>向上滚动</button><button data-hid="scr_dn"><i data-icon="down"></i>向下滚动</button></div>
+      <button id="disconnect" class="full">断开蓝牙并重新广播</button>
+      <p>在旋钮的 S-Dial 页面，短按播放或暂停，长按切换模式，快速逆时针转动返回。</p>
+    </section>
+  </div>
+
+  <div id="page-living" hidden>
+    <div class="bar livingbar"><p id="livingInfo"></p><button id="manage"><i data-icon="sliders"></i>管理设备</button></div>
+    <section id="editor" hidden>
+      <div class="bar"><h2>我的设备</h2><button id="add">＋ 添加设备</button></div>
+      <p>最多 6 台，每个名称限 18 字节。改名和排序保留绑定，换类型需要重新绑定。</p>
+      <p id="screenNames" role="status" hidden></p>
+      <form id="house" method="post"><div id="devices"></div>
+        <div class="actions"><button class="primary">保存设备</button><button id="discard" type="button">取消</button></div>
+      </form>
+    </section>
+    <div id="rooms" class="panel"></div>
+    <dialog id="binding" aria-labelledby="bindTitle">
+      <div class="bar"><h2 id="bindTitle">绑定设备</h2><button id="closeBind" aria-label="关闭">✕</button></div>
+      <p>请将 Home Assistant 和旋钮接入同一 MQTT 服务。如有旧版自动化，请替换。</p>
+      <h3>创建自动化</h3>
+      <label for="entity">从 Home Assistant 复制实体 ID</label>
+      <input id="entity" spellcheck="false" autocomplete="off" autocapitalize="none" maxlength="128">
+      <p>在 HA 设置中创建空白自动化，打开右上角菜单，选择「以 YAML 编辑」，粘贴并保存。</p>
+      <button class="primary full" id="copyRule">复制自动化</button>
+      <textarea id="rule" readonly hidden aria-label="自动化配置"></textarea>
+      <details><summary>或下载蓝图，直接选择实体</summary>
+        <p>把文件放进 HA 配置目录下的 blueprints/automation/smartknob/ 文件夹。重新加载自动化，在蓝图中按名称找到这台设备，点选实体并保存。</p>
+        <button id="blueprint" class="full">下载蓝图</button>
+      </details>
+      <p id="acHelp">空调需使用摄氏度单目标温度。风速支持 auto、low、medium、high。</p>
+      <h3>验证绑定</h3><p id="probeNote" role="status"></p><button id="probe" class="full">测试连接 · 仅读取状态</button>
+    </dialog>
+    <script type="text/plain" id="blueprintData"><!-- blueprint --></script>
+  </div>
+
+  <div id="page-network" hidden>
+    <p class="note">仅在可信局域网内操作。此页面使用明文 HTTP，无登录保护。保存后会重新连接 Wi-Fi 和 MQTT。</p>
+    <div class="cols">
+      <section><h2><i data-icon="wifi"></i>Wi-Fi 配网</h2>
+        <form id="wireless" method="post" autocomplete="off">
+          <label for="wifi_ssid">网络名称 · 2.4 GHz</label><input id="wifi_ssid" autocapitalize="none" spellcheck="false" name="wifi_ssid" maxlength="32" placeholder="最多 32 字节" required>
+          <label for="wifi_pass">Wi-Fi 密码</label><input id="wifi_pass" name="wifi_pass" type="password" autocomplete="new-password" maxlength="63" placeholder="留空保留原密码">
+          <p>请使用 WPA2 或兼容网络。更换网络后，在设备系统信息中查看新 IP。</p>
+          <button class="primary">保存 Wi-Fi</button>
+        </form>
+      </section>
+      <section><h2><i data-icon="cloud"></i>MQTT 服务</h2>
+        <form id="broker" method="post" autocomplete="off">
+          <label for="mqtt_uri">服务器地址</label><input id="mqtt_uri" autocapitalize="none" spellcheck="false" name="mqtt_uri" maxlength="127" placeholder="mqtt://192.168.1.10:1883" required>
+          <div class="split"><div><label for="mqtt_user">用户名</label><input id="mqtt_user" autocapitalize="none" spellcheck="false" name="mqtt_user" maxlength="63"></div>
+            <div><label for="mqtt_pass">密码</label><input id="mqtt_pass" name="mqtt_pass" type="password" autocomplete="new-password" maxlength="63" placeholder="留空保留"></div></div>
+          <label><input type="checkbox" id="clear_mqtt" name="clear_mqtt" value="1">清除已保存的 MQTT 密码</label>
+          <button class="primary">保存 MQTT</button>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <div id="page-system" hidden>
+    <div class="cols">
+      <section><h2><i data-icon="chip"></i>设备信息</h2><dl>
+        <dt>主控</dt><dd>ESP32-S3</dd><dt>固件版本</dt><dd id="version">—</dd>
+        <dt>运行时间</dt><dd id="uptime">—</dd><dt>可用堆内存</dt><dd id="heap">—</dd>
+        <dt>IP 地址</dt><dd id="ip">—</dd><dt>Wi-Fi 信号</dt><dd id="rssi">—</dd>
+        <dt>最近同步</dt><dd id="updated">—</dd>
+        <dt><label for="material">网页外观</label></dt><dd>
+          <select id="material" title="仅此浏览器"><option value="auto">跟随系统</option><option value="glass">液态玻璃</option><option value="solid">减少透明度</option></select>
+        </dd>
+      </dl></section>
+      <section><h2><i data-icon="download"></i>固件升级</h2>
+        <p>只选择为这块板编译的 SmartKnob.bin 应用固件（最大 3 MiB）。请在可信网络内操作，保持电源和网络稳定。</p>
+        <label class="picker" for="file"><i data-icon="upload"></i><span id="fileLabel">选择 .bin 固件</span><input type="file" id="file" aria-label="选择应用固件" accept=".bin"></label>
+        <progress id="progress" value="0" max="100" hidden></progress>
+        <p id="uploadmsg" role="status">升级成功后设备会自动重启。</p>
+        <button id="flash" class="primary">上传并升级</button>
+      </section>
+    </div>
+    <section><h2><i data-icon="refresh"></i>设备管理</h2>
+      <div class="bar manage"><p>重启设备会清空内存中的环境历史。</p><button id="restart">重启设备</button></div>
+      <div class="bar manage"><p>清除 Wi-Fi、MQTT、家居列表和显示设置，恢复固件默认配置。保留触摸与电机校准。</p><button id="erase" class="red">清除网页配置</button></div>
+    </section>
+  </div>
+  <footer><span id="summary">SmartKnob · ESP32-S3</span><span>仅供可信局域网使用 · HTTP</span></footer>
+</main>
+<div id="toast" role="status" hidden></div>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute"><defs id="optics"></defs></svg>
+<script>/* app.js */</script>
+</body>
+</html>

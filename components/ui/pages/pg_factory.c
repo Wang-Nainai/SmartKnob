@@ -47,8 +47,8 @@ static void factory_refresh(factory_data_t *d)
     for (int i = 0; i < FACTORY_ITEMS; i++) {
         lv_obj_t *row = d->rows[i];
         if (i == d->focus) {
-            lv_obj_set_style_border_color(row, lv_color_hex(XK_COLOR_ACCENT), 0);
-            lv_obj_set_style_border_width(row, 2, 0);
+            lv_obj_set_style_border_color(row, lv_color_hex(XK_COLOR_SYSTEM), 0);
+            lv_obj_set_style_border_width(row, 1, 0);
             lv_obj_set_style_bg_color(row, lv_color_hex(XK_COLOR_PANEL), 0);
             lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         } else {
@@ -66,7 +66,7 @@ static void factory_update_status(factory_data_t *d)
     case 3: {  /* Encoder */
         int32_t pos = motor_get_position();
         float deg = motor_get_angle_offset_deg();
-        snprintf(buf, sizeof(buf), "pos=%ld  off=%.1f deg", (long)pos, (double)deg);
+        snprintf(buf, sizeof(buf), "P %ld  %.1f°", (long)pos, (double)deg);
         lv_label_set_text(d->status, buf);
         break;
     }
@@ -76,7 +76,7 @@ static void factory_update_status(factory_data_t *d)
         uint8_t has;
         ui_env_get(&co2, &t, &rh, &has);
         if (has) {
-            snprintf(buf, sizeof(buf), "CO2=%u ppm  %.1f C  %.0f %%", co2, (double)t, (double)rh);
+            snprintf(buf, sizeof(buf), "%u ppm  %.1f°C  %.0f%%", co2, (double)t, (double)rh);
         } else {
             snprintf(buf, sizeof(buf), "no data");
         }
@@ -129,10 +129,15 @@ static void factory_row_cb(lv_event_t *e)
         lv_label_set_text(d->status, buf);
         break;
     case 2:  /* Motor: 振动反馈 */
-        motor_shake(3, 40);
-        lv_label_set_text(d->status, "Motor shake OK");
+        if (motor_is_ready()) {
+            motor_shake(3, 40);
+            lv_label_set_text(d->status, "Motor shake requested");
+        } else {
+            lv_label_set_text(d->status, "Motor unavailable");
+        }
         break;
     default:
+        factory_update_status(d);
         break;
     }
 }
@@ -178,8 +183,8 @@ static void factory_timer_cb(lv_timer_t *t)
         uint16_t z1, z2, rx, ry;
         bool touched = display_touch_get_raw(&z1, &z2, &rx, &ry);
         char buf[128];
-        snprintf(buf, sizeof(buf), "z1=%u  z2=%u\nraw x=%u y=%u  %s\n\nT_CLK/T_DIN/T_DO \xE9\x9C\x80\xE6\x8E\xA5" "SCK/MOSI/MISO",
-                 z1, z2, rx, ry, touched ? "\xE2\x97\x8F" : "-");
+        snprintf(buf, sizeof(buf), "z1=%u  z2=%u\nx=%u y=%u  %s\n\nT_CLK / T_DIN / T_DO\nSCK / MOSI / MISO",
+                 z1, z2, rx, ry, touched ? "ON" : "-");
         lv_label_set_text(d->raw_label, buf);
         return;
     }
@@ -188,8 +193,7 @@ static void factory_timer_cb(lv_timer_t *t)
 
 static void pg_factory_create(page_t *p)
 {
-    factory_data_t *d = calloc(1, sizeof(factory_data_t));
-    p->data = d;
+    factory_data_t *d = p->data;
     d->focus = 0;
     d->in_touch_test = false;
     d->led_state = 0;
@@ -198,10 +202,10 @@ static void pg_factory_create(page_t *p)
     for (int i = 0; i < FACTORY_ITEMS; i++) {
         lv_obj_t *row = lv_obj_create(p->root);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 240, 44);
-        lv_obj_set_pos(row, 0, 30 + i * 44);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_LEFT, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(XK_COLOR_ACCENT), 0);
+        lv_obj_set_size(row, 224, 42);
+        lv_obj_set_pos(row, 8, 30 + i * 44);
+        lv_obj_set_style_radius(row, 13, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(XK_COLOR_SYSTEM), 0);
         lv_obj_set_style_border_post(row, true, 0);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_user_data(row, p);
@@ -229,12 +233,12 @@ static void pg_factory_create(page_t *p)
     lv_label_set_text(d->status, "\xE7\x82\xB9\xE5\x87\xBB\xE6\x89\xA7\xE8\xA1\x8C\xE6\xB5\x8B\xE8\xAF\x95");
     lv_obj_align(d->status, LV_ALIGN_BOTTOM_MID, 0, -10);
 
-    /* 触摸测试全屏视图 (y=22 起, 高 298, 恰好铺满页面不产生滚动) */
+    /* 触摸测试全屏视图 (y=24 起, 高 296, 恰好铺满页面不产生滚动) */
     d->touch_scr = lv_obj_create(p->root);
     lv_obj_remove_style_all(d->touch_scr);
-    lv_obj_set_size(d->touch_scr, 240, 298);
-    lv_obj_set_pos(d->touch_scr, 0, 22);
-    lv_obj_set_style_bg_color(d->touch_scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_size(d->touch_scr, 240, 296);
+    lv_obj_set_pos(d->touch_scr, 0, 24);
+    lv_obj_set_style_bg_color(d->touch_scr, lv_color_hex(XK_COLOR_BG), 0);
     lv_obj_set_style_bg_opa(d->touch_scr, LV_OPA_COVER, 0);
     lv_obj_add_flag(d->touch_scr, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(d->touch_scr, factory_touch_cb, LV_EVENT_CLICKED, p);
@@ -246,9 +250,10 @@ static void pg_factory_create(page_t *p)
     lv_obj_align(d->touch_label, LV_ALIGN_CENTER, 0, 60);
 
     d->raw_label = lv_label_create(d->touch_scr);
-    lv_obj_set_style_text_color(d->raw_label, lv_color_hex(XK_COLOR_GREEN), 0);
+    lv_obj_set_style_text_color(d->raw_label, lv_color_hex(XK_COLOR_SYSTEM), 0);
     lv_obj_set_style_text_font(d->raw_label, &lv_font_montserrat_14, 0);
     lv_label_set_text(d->raw_label, "z1=--  z2=--");
+    lv_obj_set_style_text_align(d->raw_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(d->raw_label, LV_ALIGN_CENTER, 0, -50);
     lv_obj_add_flag(d->raw_label, LV_OBJ_FLAG_HIDDEN);
 
@@ -279,6 +284,7 @@ static void pg_factory_on_rotate(page_t *p, int32_t steps)
         d->focus += FACTORY_ITEMS;
     }
     factory_refresh(d);
+    if (d->focus < 3) lv_label_set_text(d->status, "点击执行测试");
     factory_update_status(d);
 }
 
@@ -308,6 +314,7 @@ static void pg_factory_on_resume(page_t *p)
 }
 
 const page_ops_t pg_factory_ops = {
+    .data_size = sizeof(factory_data_t),
     .create = pg_factory_create,
     .destroy = pg_factory_destroy,
     .on_rotate = pg_factory_on_rotate,

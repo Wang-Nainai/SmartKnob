@@ -56,8 +56,8 @@ static void scd40_task(void *arg)
         if (scd40_data_ready(&ready) != ESP_OK || !ready) {
             continue;
         }
-        /* Sensirion 命令间隔 >=1ms: get_data_ready(0xE1B8) 后立即发
-         * read_measurement(0x0344) 会 NACK/超时 (实测 err=0x103 刷屏),
+        /* Sensirion 命令间隔 >=1ms: get_data_ready(0xE4B8) 后立即发
+         * read_measurement(0xEC05) 会 NACK/超时 (实测 err=0x103 刷屏),
          * v1.0.0-16 偶发成功的那次恰因前次失败自带 200ms 超时间隔 */
         vTaskDelay(pdMS_TO_TICKS(2));
         if (scd40_read(&data) == ESP_OK) {
@@ -65,7 +65,7 @@ static void scd40_task(void *arg)
             ESP_LOGI(TAG, "CO2=%u ppm, T=%.1f C, RH=%.1f %%",
                      data.co2_ppm, data.temperature_c, data.humidity_pct);
             app_state_set_env(data.co2_ppm, data.temperature_c, data.humidity_pct);
-            mqtt_ha_publish(data.co2_ppm, data.temperature_c, data.humidity_pct);
+            mqtt_ha_publish();
             env_hist_push_if_due(data.co2_ppm, data.temperature_c, data.humidity_pct);
         } else {
             if (++read_fail_streak >= 5) {
@@ -92,6 +92,7 @@ void on_wifi_connected(void)
 
 void on_wifi_disconnected(void)
 {
+    webcfg_set_ip("0.0.0.0");
     ESP_LOGI(TAG, "WiFi disconnected callback");
     led_set_color(255, 0, 0);
 }
@@ -112,12 +113,16 @@ void app_main(void)
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
-        ESP_ERROR_CHECK(nvs_flash_init());
+        nvs_ret = nvs_flash_init();
     }
+    ESP_ERROR_CHECK(nvs_ret);
 
     app_state_init();
+    if (!env_hist_init()) {
+        ESP_LOGE(TAG, "Environment history unavailable");
+    }
     led_init();
-    display_init();
+    ESP_ERROR_CHECK(display_init());
 
 #if CONFIG_MOTOR_ENABLE
     ESP_LOGI(TAG, "Initializing motor");
@@ -128,9 +133,12 @@ void app_main(void)
     }
 #endif
 
+    /* 先完成队列初始化，再启动 LVGL 输入消费，失败时仍可触摸操作。 */
+    esp_err_t input_err = knob_input_init();
+    if (input_err != ESP_OK) {
+        ESP_LOGE(TAG, "Knob input unavailable: %s", esp_err_to_name(input_err));
+    }
     smartknob_ui_init();
-
-    knob_input_init();
 
     ESP_LOGI(TAG, "Initializing SCD40");
     if (scd40_init() == ESP_OK) {
@@ -140,19 +148,24 @@ void app_main(void)
         } else {
             ESP_LOGE(TAG, "SCD40 failed to start measurement, err=0x%X", start_err);
         }
-        xTaskCreatePinnedToCore(scd40_task, "scd40", 4096, NULL, 3, NULL, 0);
+        if (xTaskCreatePinnedToCore(scd40_task, "scd40", 4096, NULL, 3, NULL, 0) != pdPASS) {
+            ESP_LOGE(TAG, "SCD40 task creation failed");
+        }
     } else {
         ESP_LOGE(TAG, "SCD40 init failed");
     }
 
     wifi_set_callbacks(on_wifi_connected, on_wifi_disconnected);
     webcfg_set_apply_cb(on_webcfg_apply);
+    webcfg_set_home_cb(mqtt_ha_home_command);
 
     led_set_color(0, 0, 255);
     /* WiFi 先于 BLE 初始化: WiFi 驱动需要成块内部 DMA 内存,
      * BLE 先起会把内部 RAM 吃掉导致 esp_wifi_init NO_MEM 崩溃(实测) */
     wifi_init();
-    blehid_init();        /* BLE HID: 电脑控制(S-Dial), 开机可配对 */
+    if (blehid_init() != ESP_OK) {
+        ESP_LOGE(TAG, "BLE HID unavailable");
+    }
     /* BLE HID 是低速外设, 让共存调度优先保障 WiFi 空口时间。
      * 不设的话 PC 连上 BLE 后(Windows 默认 7.5ms 连接间隔)WiFi 被
      * 高频抢占, 网页几乎无法打开(实测症状: httpd 正常但无响应) */
@@ -188,6 +201,9 @@ void app_main(void)
     mqtt_ha_init();   /* 幂等; 断网时 esp-mqtt 自动重试, 联网即接上 */
 
     while (1) {
+#if CONFIG_WIFI_AP_FALLBACK_ENABLE
+        if (wifi_is_connected() && wifi_ap_is_active()) wifi_ap_fallback_stop();
+#endif
         /* 堆水位监控: BLE+WiFi 同开时防堆耗尽(曾致 wifi 丢包 + printf 断言崩溃)。
          * 单独监控内部 8bit 内存 -- BLE/WiFi 控制器只从这里分配 */
         ESP_LOGI(TAG, "heap free=%u min=%u largest=%u internal_free=%u largest=%u",
@@ -196,6 +212,9 @@ void app_main(void)
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        for (int i = 0; i < 25; i++) {
+            vTaskDelay(pdMS_TO_TICKS(400));
+            mqtt_ha_discovery_step();
+        }
     }
 }

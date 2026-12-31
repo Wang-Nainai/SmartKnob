@@ -22,12 +22,25 @@ enum {
 
 typedef struct {
     char name[HASS_NAME_MAX_BYTES];   /* UTF-8 显示名 */
-    uint8_t type;                     /* HASS_TYPE_* */
+    uint8_t type;
+    int id;   /* stable MQTT identity, independent of visual order */                     /* HASS_TYPE_* */
 } hass_device_cfg_t;
 
 /* 读出设备列表; 返回设备数 (>=1, 解析失败回退默认 4 台) */
 int hass_cfg_load(hass_device_cfg_t *out, int max);
 
-/* 保存原始行文本 ("名称,类型" 每行一条); 返回实际解析到的设备数,
- * 0 条视为非法不写入并返回 0. 写入方负责在保存后触发 mqtt 重连重发发现 */
+typedef struct {
+    int power;   /* 0 off, 1 on, -1 HA unavailable, -2 no fresh report */
+    int temp;    /* 16..30 or -1 */
+    int fan;     /* 0..3 or -1 */
+    unsigned seq;
+    unsigned probe;
+} hass_state_t;
+unsigned hass_cfg_generation(void);
+void hass_state_reset(void);
+bool hass_state_receive(const char *topic, int tlen, const char *data, int len);
+hass_state_t hass_state_get(int id);
+
+/* 保存原始行文本 ("名称,类型" 每行一条); 每行可带第三列持久标识，0 表示新设备。
+ * 写入成功返回 true，拒绝重复名称、非法标识或无效行。 */
 bool hass_cfg_save(const char *lines);

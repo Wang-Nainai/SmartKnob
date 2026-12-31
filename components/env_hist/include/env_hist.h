@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /* 两组环形缓冲(均存 PSRAM, 重启清零, 不磨损 flash):
  *  - 高分辨率: 120 点 x 60s = 2h, 供设备端环境页趋势图
@@ -13,16 +14,14 @@
 /* 距上次采样满间隔才入队(首个样本立即入队) */
 void env_hist_push_if_due(uint16_t co2_ppm, float temp_c, float rh_pct);
 
-/* ---- 高分辨率 2h 窗口 ---- */
-uint32_t env_hist_seq(void);         /* 累计样本数, 值变化即有新样本 */
-int env_hist_count(void);            /* 当前缓冲内样本数 */
-uint16_t env_hist_co2_at(int i);     /* i=0 最旧; 越界返回 0 */
-int16_t  env_hist_temp_x10_at(int i);
-int16_t  env_hist_rh_x10_at(int i);
+typedef struct {
+    uint16_t co2;
+    int16_t temp_x10;
+    int16_t rh_x10;
+    uint32_t uptime_s; /* seconds since boot at capture */
+} env_sample_t;
 
-/* ---- 粗粒度 24h 窗口 (web 用) ---- */
-uint32_t env_day_seq(void);
-int env_day_count(void);
-uint16_t env_day_co2_at(int i);
-int16_t  env_day_temp_x10_at(int i);
-int16_t  env_day_rh_x10_at(int i);
+bool env_hist_init(void);
+uint32_t env_hist_sequence(void);
+/* day=true 时 out 容量须为 ENV_DAY_N，否则为 ENV_HIST_N。按从旧到新返回样本。 */
+int env_hist_snapshot(env_sample_t *out, bool day, uint32_t *seq);

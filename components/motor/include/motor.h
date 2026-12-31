@@ -37,17 +37,19 @@ void motor_set_mode_range(motor_mode_t mode, int32_t min_position, int32_t max_p
 void motor_set_position(int32_t position);
 int32_t motor_get_position(void);
 bool motor_is_ready(void);
+bool motor_feedback_enabled(void);
 void motor_set_position_cb(void (*cb)(int32_t position, void *ctx), void *ctx);
 void motor_shake(int strength, int delay_ms);
 void motor_disable(void);
 int motor_get_mode_count(void);
 const char *motor_mode_name(int mode);
 float motor_get_angle_offset_deg(void);
+float motor_mode_step_deg(int mode);
 /* 模式/位置重置序列号: 每次模式切换或位置强制设置时递增,
  * 供 input 组件检测并静默重同步(防页面切换后的幽灵旋转) */
 uint32_t motor_get_mode_seq(void);
 /* 清除 FOC 校准存档(接线方向), 下次开机重新探测方向+锚定零电角 */
-void motor_clear_calibration(void);
+bool motor_clear_calibration(void);
 
 #ifdef __cplusplus
 }

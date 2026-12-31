@@ -62,10 +62,17 @@ static lv_display_t *lvgl_disp = NULL;
 #define LCD_BL_DEFAULT_PCT   100
 #define LCD_BL_TIMEOUT_DEFAULT_SEC 30
 
-static volatile int s_brightness_pct = LCD_BL_DEFAULT_PCT;
-static volatile int s_screen_timeout_sec = LCD_BL_TIMEOUT_DEFAULT_SEC;
-static volatile bool s_screen_off = false;
-static esp_timer_handle_t s_off_timer = NULL;
+static _lock_t s_bl_lock;
+static int s_brightness_pct = LCD_BL_DEFAULT_PCT;
+static int s_preview_pct = -1;
+
+static int active_brightness(void)
+{
+    return s_preview_pct < 0 ? s_brightness_pct : s_preview_pct;
+}
+static int s_screen_timeout_sec = LCD_BL_TIMEOUT_DEFAULT_SEC;
+static bool s_screen_off;
+static int64_t s_activity_us;
 
 static void bl_set_duty(int pct)
 {
@@ -74,61 +81,76 @@ static void bl_set_duty(int pct)
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LCD_BL_LEDC_CHANNEL);
 }
 
-static void screen_off_cb(void *arg)
+/* 在 LVGL 处理完本轮触摸和旋钮后检查。使用同一把锁串行化网页设置，
+ * 避免已到期的旧回调在一次新的唤醒之后又关灯。 */
+static void check_backlight_timeout(void)
 {
-    s_screen_off = true;
-    bl_set_duty(0);
+    _lock_acquire(&s_bl_lock);
+    if (!s_screen_off && s_screen_timeout_sec > 0 &&
+        esp_timer_get_time() - s_activity_us >= s_screen_timeout_sec * 1000000LL) {
+        s_screen_off = true;
+        bl_set_duty(0);
+    }
+    _lock_release(&s_bl_lock);
 }
 
 void display_set_brightness(int percent)
 {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
+    _lock_acquire(&s_bl_lock);
+    s_preview_pct = -1;
     s_brightness_pct = percent;
-    if (!s_screen_off) {
-        bl_set_duty(percent);
-    }
+    if (!s_screen_off) bl_set_duty(percent);
+    _lock_release(&s_bl_lock);
+}
+
+void display_preview_brightness(int percent)
+{
+    if (percent > 100) percent = 100;
+    _lock_acquire(&s_bl_lock);
+    s_preview_pct = percent;
+    if (!s_screen_off) bl_set_duty(active_brightness());
+    _lock_release(&s_bl_lock);
 }
 
 int display_get_brightness(void)
 {
-    return s_brightness_pct;
+    _lock_acquire(&s_bl_lock);
+    int value = s_brightness_pct;
+    _lock_release(&s_bl_lock);
+    return value;
 }
 
 void display_set_screen_timeout(int seconds)
 {
-    if (seconds < 0) seconds = 0;
-    s_screen_timeout_sec = seconds;
-    if (s_off_timer) {
-        if (seconds > 0) {
-            esp_timer_stop(s_off_timer);
-            if (!s_screen_off) {
-                esp_timer_start_once(s_off_timer, (uint64_t)seconds * 1000000ULL);
-            }
-        } else {
-            esp_timer_stop(s_off_timer);
-        }
+    _lock_acquire(&s_bl_lock);
+    s_screen_timeout_sec = seconds > 0 ? seconds : 0;
+    s_activity_us = esp_timer_get_time();
+    if (s_screen_timeout_sec == 0 && s_screen_off) {
+        s_screen_off = false;
+        bl_set_duty(active_brightness());
     }
+    _lock_release(&s_bl_lock);
 }
 
 int display_get_screen_timeout(void)
 {
-    return s_screen_timeout_sec;
+    _lock_acquire(&s_bl_lock);
+    int value = s_screen_timeout_sec;
+    _lock_release(&s_bl_lock);
+    return value;
 }
 
 void display_notify_activity(void)
 {
+    _lock_acquire(&s_bl_lock);
+    s_activity_us = esp_timer_get_time();
     if (s_screen_off) {
         s_screen_off = false;
-        bl_set_duty(s_brightness_pct);
+        bl_set_duty(active_brightness());
     }
-    if (s_screen_timeout_sec > 0 && s_off_timer) {
-        /* esp_timer_start_once 对运行中的 timer 返回 ESP_ERR_INVALID_STATE
-         * 且不重启倒计时 —— 不先 stop 的话, 开机启动的那次倒计时会一直
-         * 计到头 (表现为"设置 2 分钟实际很快熄屏") */
-        esp_timer_stop(s_off_timer);
-        esp_timer_start_once(s_off_timer, (uint64_t)s_screen_timeout_sec * 1000000ULL);
-    }
+    _lock_release(&s_bl_lock);
 }
 
 static bool notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
@@ -146,7 +168,13 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     int offsety1 = area->y1;
     int offsety2 = area->y2;
     lv_draw_sw_rgb565_swap(px_map, (offsetx2 + 1 - offsetx1) * (offsety2 + 1 - offsety1));
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, px_map);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1,
+                                               offsetx2 + 1, offsety2 + 1, px_map);
+    if (err != ESP_OK) {
+        /* 发送未入队时不会有传输完成回调，必须释放本次刷新。 */
+        lv_display_flush_ready(disp);
+        ESP_LOGE(TAG, "LCD transfer failed: %d", err);
+    }
 }
 
 /* ==================== XPT2046 裸驱动 ====================
@@ -247,7 +275,7 @@ static uint16_t tp_read_reg(uint8_t cmd)
 /* 店家滤波: 采 TP_READ_TIMES 次, 排序去极值, 取中间均值 */
 static uint16_t tp_read_filtered(uint8_t cmd)
 {
-    uint16_t buf[TP_READ_TIMES];
+    uint16_t buf[TP_READ_TIMES] = {0};
     for (int i = 0; i < TP_READ_TIMES; i++) {
         buf[i] = tp_read_reg(cmd);
     }
@@ -415,6 +443,7 @@ static void lvgl_port_task(void *arg)
     while (1) {
         _lock_acquire(&lvgl_api_lock);
         uint32_t time_till_next_ms = lv_timer_handler();
+        check_backlight_timeout();
         _lock_release(&lvgl_api_lock);
         time_till_next_ms = time_till_next_ms > LVGL_TASK_MIN_DELAY_MS ? time_till_next_ms : LVGL_TASK_MIN_DELAY_MS;
         time_till_next_ms = time_till_next_ms < LVGL_TASK_MAX_DELAY_MS ? time_till_next_ms : LVGL_TASK_MAX_DELAY_MS;
@@ -487,11 +516,7 @@ esp_err_t display_init(void)
     };
     ESP_ERROR_CHECK(ledc_channel_config(&bl_channel));
 
-    const esp_timer_create_args_t off_timer_args = {
-        .callback = &screen_off_cb,
-        .name = "bl_off",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&off_timer_args, &s_off_timer));
+    s_activity_us = esp_timer_get_time();
 
     ESP_LOGI(TAG, "Initialize SPI bus");
     spi_bus_config_t buscfg = {
@@ -613,7 +638,10 @@ esp_err_t display_init(void)
     touch_cal_load();   /* 已校准则启用仿射映射 */
 
     ESP_LOGI(TAG, "Create LVGL task");
-    xTaskCreatePinnedToCore(lvgl_port_task, "LVGL", LVGL_TASK_STACK_SIZE, NULL, LVGL_TASK_PRIORITY, NULL, LVGL_TASK_CORE);
+    if (xTaskCreatePinnedToCore(lvgl_port_task, "LVGL", LVGL_TASK_STACK_SIZE, NULL,
+                                LVGL_TASK_PRIORITY, NULL, LVGL_TASK_CORE) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
 
     ESP_LOGI(TAG, "Display init done");
     return ESP_OK;

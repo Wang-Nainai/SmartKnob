@@ -1,0 +1,96 @@
+blueprint:
+  name: SmartKnob · 家居控制
+  description: 选择同一 MQTT 服务下要控制的实体。空调需支持摄氏度单设定点。
+  domain: automation
+  input:
+    slot:
+      name: 绑定标识（由旋钮自动填写）
+      selector:
+        text:
+    appliance:
+      name: 选择实体
+      selector:
+        entity:
+          filter:
+            - domain: light
+            - domain: climate
+
+mode: queued
+max: 10
+trigger_variables:
+  key: !input slot
+variables:
+  device_key: !input slot
+  entity: !input appliance
+triggers:
+  - trigger: mqtt
+    topic: smartknob/action
+    payload: "{{ key ~ '_on' }}"
+    id: power_on
+  - trigger: mqtt
+    topic: smartknob/action
+    payload: "{{ key ~ '_off' }}"
+    id: power_off
+  - trigger: mqtt
+    topic: "smartknob/level/{{ key }}_temp"
+    id: temperature
+  - trigger: mqtt
+    topic: "smartknob/level/{{ key }}_fan"
+    id: fan
+  - trigger: mqtt
+    topic: "smartknob/level/{{ key }}_sync"
+    id: read
+  - trigger: state
+    entity_id: !input appliance
+    id: changed
+  - trigger: time_pattern
+    seconds: "/30"
+    id: heartbeat
+  - trigger: homeassistant
+    event: start
+    id: startup
+actions:
+  - choose:
+      - conditions: "{{ trigger.id == 'power_on' }}"
+        sequence:
+          - action: homeassistant.turn_on
+            target:
+              entity_id: !input appliance
+      - conditions: "{{ trigger.id == 'power_off' }}"
+        sequence:
+          - action: homeassistant.turn_off
+            target:
+              entity_id: !input appliance
+      - conditions: >-
+          {{ trigger.id == 'temperature' and entity.startswith('climate.')
+             and trigger.payload in ['16','17','18','19','20','21','22','23','24','25','26','27','28','29','30']
+             and (state_attr(entity,'min_temp') | float(16)) <= (trigger.payload | int) <= (state_attr(entity,'max_temp') | float(30)) }}
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: !input appliance
+            data:
+              temperature: "{{ trigger.payload | int }}"
+      - conditions: >-
+          {{ trigger.id == 'fan' and entity.startswith('climate.')
+             and trigger.payload in ['0','1','2','3']
+             and ['auto','low','medium','high'][trigger.payload | int] in (state_attr(entity,'fan_modes') or []) }}
+        sequence:
+          - action: climate.set_fan_mode
+            target:
+              entity_id: !input appliance
+            data:
+              fan_mode: "{{ ['auto','low','medium','high'][trigger.payload | int] }}"
+  - action: mqtt.publish
+    data:
+      topic: "smartknob/state/{{ device_key }}"
+      qos: 1
+      retain: false
+      payload: >-
+        {%- set s = states(entity) -%}
+        {%- set p = -1 if s in ['unknown','unavailable'] else (0 if s == 'off' else 1) -%}
+        {%- set ac = entity.startswith('climate.') and p >= 0 -%}
+        {%- set t = state_attr(entity,'temperature') | float(-1) if ac else -1 -%}
+        {%- set f = state_attr(entity,'fan_mode') if ac else none -%}
+        {%- set speeds = ['auto','low','medium','high'] -%}
+        {{ p }}|{{ t | int if 16 <= t <= 30 and t == t | int else -1 }}|{{ speeds.index(f) if f in speeds else -1 }}|{{ trigger.payload | int(0) if trigger.id == 'read' else 0 }}

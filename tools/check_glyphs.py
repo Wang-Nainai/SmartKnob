@@ -9,6 +9,7 @@ import re
 import os
 import glob
 import sys
+from ui_strings import ui_strings
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,27 +23,12 @@ covered = {range_start + int(v, 16) for v in re.findall(r"0x([0-9A-Fa-f]{4})", u
 
 used = {}
 files_all = (glob.glob(os.path.join(ROOT, "components/ui/pages/*.c"))
-             + [os.path.join(ROOT, "components/ui/smartknob_ui.c")])
+             + [os.path.join(ROOT, "components/ui/smartknob_ui.c"),
+                os.path.join(ROOT, "components/motor/motor.cpp")])
 for p in files_all:
     src = io.open(p, encoding="utf-8").read()
 
-    def decode(sstr):
-        out = bytearray()
-        i = 0
-        while i < len(sstr):
-            if sstr[i] == "\\" and i + 1 < len(sstr) and sstr[i + 1] == "x":
-                out.append(int(sstr[i + 2:i + 4], 16))
-                i += 4
-            else:
-                out.extend(sstr[i].encode("utf-8"))
-                i += 1
-        return out.decode("utf-8", errors="replace")
-
-    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', src):
-        try:
-            txt = decode(m.group(1))
-        except Exception:
-            continue
+    for txt in ui_strings(src):
         for ch in txt:
             if ord(ch) >= 0x2E80:
                 used.setdefault(ch, set()).add(os.path.basename(p))

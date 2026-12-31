@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 #include "page_mgr.h"
 #include "motor.h"
 
@@ -13,7 +14,9 @@ typedef struct {
     lv_obj_t *range_arc;  /* 量程窗口弧(有界模式显示, 无界隐藏) */
     lv_obj_t *red_arc;    /* 越界红弧 */
     lv_obj_t *bezel;      /* 外围细刻度圈 */
-    lv_obj_t *dot;        /* 主题蓝指示圆点 */
+    lv_obj_t *dot;        /* 功能色指示圆点 */
+    lv_obj_t *label_count;
+    lv_obj_t *unit;
     lv_obj_t *label_value;
     lv_obj_t *label_mode;
     lv_timer_t *timer;
@@ -35,8 +38,10 @@ static void pg_apply_mode(pg_data_t *d)
     int count = motor_get_mode_count();
 
     char buf[48];
-    snprintf(buf, sizeof(buf), "%s   %d / %d", motor_mode_name(m), m + 1, count);
-    lv_label_set_text(d->label_mode, buf);
+    snprintf(buf, sizeof(buf), "%02d / %02d", m + 1, count);
+    lv_label_set_text(d->label_count, buf);
+    lv_label_set_text(d->label_mode, motor_mode_name(m));
+    lv_label_set_text(d->unit, m == MOTOR_MODE_AUTO_RETURN_CENTER ? "偏转角度 °" : "当前档位");
 
     switch (m) {
     case MOTOR_MODE_ON_OFF: {
@@ -56,7 +61,6 @@ static void pg_apply_mode(pg_data_t *d)
         break;
     }
     case MOTOR_MODE_UNBOUND_NO_DETENTS:
-    case MOTOR_MODE_MULTI_TURN_NO_DETENTS:
     case MOTOR_MODE_UNBOUNDED_DETENTS:
     case MOTOR_MODE_AUTO_RETURN_CENTER: {
         d->win_min = 0;
@@ -70,6 +74,7 @@ static void pg_apply_mode(pg_data_t *d)
         int32_t max = 31;
         int32_t min = 0;
         if (m == MOTOR_MODE_BOUND_NO_DETENTS) max = 10;
+        if (m == MOTOR_MODE_MULTI_TURN_NO_DETENTS) max = 72;
         if (m == MOTOR_MODE_FINE_NO_DETENTS || m == MOTOR_MODE_FINE_DETENTS) max = 255;
         if (m == MOTOR_MODE_RETURN_CENTER_WITH_DETENTS) { min = -6; max = 6; }
         d->win_min = min;
@@ -108,30 +113,29 @@ static void pg_dot_set(pg_data_t *d, int deg)
 static void pg_refresh_fill(pg_data_t *d, int32_t pos)
 {
     float off = motor_get_angle_offset_deg();
+    if (!isfinite(off)) off = 0;
 
     if (d->win_span == 360) {
         lv_arc_set_angles(d->range_arc, 0, 0);
         lv_arc_set_angles(d->red_arc, 0, 0);
-        pg_dot_set(d, (int32_t)(pos % 72) * 5);
+        /* 正偏角对应逆时针。回中模式只有 0 档，必须用偏角才能看到动作。 */
+        double deg = pos * (double)motor_mode_step_deg(d->mode) - off;
+        pg_dot_set(d, (int)lround(fmod(deg, 360.0)));
         lv_obj_clear_flag(d->dot, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
     /* 有界: 填充弧 (窗口弧 main=背景, indicator 从窗口起点长出) */
     lv_obj_add_flag(d->dot, LV_OBJ_FLAG_HIDDEN);
-    int32_t v = pos - d->win_min;
-    if (v < 0) v = 0;
+    int32_t v = pos <= d->win_min ? 0 : pos >= d->win_max ? d->win_max-d->win_min : pos-d->win_min;
     int32_t vmax = d->win_max - d->win_min;
-    if (v > vmax) v = vmax;
     int32_t end = d->win_deg0 + (int32_t)(((int64_t)v * d->win_span) / vmax);
     lv_arc_set_angles(d->range_arc, d->win_deg0, end);
 
     /* 红弧: 位置停在边界档 且 档内偏移朝界外, 幅值封顶 90°、
      * 最短可视 25° (端点制动拉回下实际越界角只有 10-40°, 原封顶 30°
      * 且无下限导致"很短一截"几乎不可见) */
-    int32_t o = (int32_t)off;
-    if (o > 90) o = 90;
-    if (o < -90) o = -90;
+    int32_t o = off > 90 ? 90 : off < -90 ? -90 : (int32_t)off;
     bool oob_min = (pos <= d->win_min && o > 0);
     bool oob_max = (pos >= d->win_max && o < 0);
     if (oob_min) {
@@ -154,7 +158,17 @@ static void pg_playground_timer(lv_timer_t *t)
     pg_refresh_fill(d, pos);
 
     char buf[24];
-    snprintf(buf, sizeof(buf), "%ld", (long)pos);
+    if (d->mode == MOTOR_MODE_AUTO_RETURN_CENTER) {
+        float off = motor_get_angle_offset_deg();
+        if (isfinite(off)) snprintf(buf, sizeof(buf), "%.0f", fabsf(off) < 0.5f ? 0.0 : -(double)off);
+        else strcpy(buf,"--");
+    } else snprintf(buf, sizeof(buf), "%ld", (long)pos);
+    size_t digits = strlen(buf);
+    if (!strcmp(lv_label_get_text(d->label_value), buf)) return;
+    const lv_font_t *font = digits <= 5 ? &lv_font_montserrat_48 :
+                            digits <= 8 ? &lv_font_montserrat_26 : &lv_font_montserrat_16;
+    if (lv_obj_get_style_text_font(d->label_value, 0) != font)
+        lv_obj_set_style_text_font(d->label_value, font, 0);
     lv_label_set_text(d->label_value, buf);
 }
 
@@ -171,8 +185,7 @@ static void pg_tap_cb(lv_event_t *e)
 
 static void pg_playground_create(page_t *p)
 {
-    pg_data_t *d = calloc(1, sizeof(pg_data_t));
-    p->data = d;
+    pg_data_t *d = p->data;
     d->mode = MOTOR_MODE_COARSE_STRONG_DETENTS;
     p->title = "\xE6\x89\x8B\xE6\x84\x9F";
 
@@ -187,8 +200,8 @@ static void pg_playground_create(page_t *p)
     lv_obj_set_style_text_font(d->label_mode, &lv_font_msyh_16, 0);
     lv_obj_align(d->label_mode, LV_ALIGN_TOP_MID, 0, 28);   /* 与 pg_hass 统一: 34 时离表盘过近 */
 
-    /* ---- 表盘 (与智能家居页同款 Apple 风格) ----
-     * 外圈刻度圈 -> 全周暗环 -> 内层渐变圆 -> 主题蓝指示点 -> 中央大数值 */
+    /* ---- 触觉测试表盘 ----
+     * 外圈刻度圈 -> 全周暗环 -> 内层圆 -> 功能色指示点 -> 中央大数值 */
 
     /* 外围刻度圈 (装饰, 固定 73 根) */
     d->bezel = lv_scale_create(p->root);
@@ -203,10 +216,10 @@ static void pg_playground_create(page_t *p)
     lv_scale_set_rotation(d->bezel, 0);
     lv_obj_set_style_length(d->bezel, 5, LV_PART_ITEMS);
     lv_obj_set_style_line_width(d->bezel, 1, LV_PART_ITEMS);
-    lv_obj_set_style_line_color(d->bezel, lv_color_hex(0x2E2E2E), LV_PART_ITEMS);
+    lv_obj_set_style_line_color(d->bezel, lv_color_hex(XK_COLOR_BORDER), LV_PART_ITEMS);
     lv_obj_set_style_length(d->bezel, 10, LV_PART_INDICATOR);
     lv_obj_set_style_line_width(d->bezel, 2, LV_PART_INDICATOR);
-    lv_obj_set_style_line_color(d->bezel, lv_color_hex(0x5A5A5A), LV_PART_INDICATOR);
+    lv_obj_set_style_line_color(d->bezel, lv_color_hex(XK_COLOR_FAINT), LV_PART_INDICATOR);
     lv_obj_remove_flag(d->bezel, LV_OBJ_FLAG_CLICKABLE);
 
     /* 全周暗色圆环 */
@@ -221,7 +234,7 @@ static void pg_playground_create(page_t *p)
     lv_obj_set_style_arc_width(d->track, 0, LV_PART_INDICATOR);
     lv_obj_set_style_arc_width(d->track, 12, LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(d->track, true, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(d->track, lv_color_hex(0x1C1C1E), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(d->track, lv_color_hex(XK_COLOR_PANEL), LV_PART_MAIN);
     lv_obj_remove_flag(d->track, LV_OBJ_FLAG_CLICKABLE);
 
     /* 量程窗口弧 (有界模式: main=量程背景弧, indicator=值填充弧, 同一根) */
@@ -237,8 +250,8 @@ static void pg_playground_create(page_t *p)
     lv_obj_set_style_arc_width(d->range_arc, 12, LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(d->range_arc, true, LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(d->range_arc, true, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(d->range_arc, lv_color_hex(0x2A2A2C), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(d->range_arc, lv_color_hex(XK_COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(d->range_arc, lv_color_hex(XK_COLOR_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(d->range_arc, lv_color_hex(XK_COLOR_MEDIA), LV_PART_INDICATOR);
     lv_obj_remove_flag(d->range_arc, LV_OBJ_FLAG_CLICKABLE);
 
     /* 越界红弧: 出界时从量程窗口边缘溢出 (X-Knob 语言)
@@ -253,29 +266,27 @@ static void pg_playground_create(page_t *p)
     lv_obj_remove_style(d->red_arc, NULL, LV_PART_KNOB);
     lv_obj_set_style_arc_width(d->red_arc, 12, LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(d->red_arc, true, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(d->red_arc, lv_color_hex(XK_COLOR_RED), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(d->red_arc, lv_color_hex(XK_COLOR_ALERT), LV_PART_INDICATOR);
     lv_obj_set_style_arc_width(d->red_arc, 0, LV_PART_MAIN);
     lv_obj_remove_flag(d->red_arc, LV_OBJ_FLAG_CLICKABLE);
 
-    /* 内层渐变圆 (下沉感) */
+    /* 内层圆 (下沉感) */
     lv_obj_t *inner = lv_obj_create(p->root);
     lv_obj_remove_style_all(inner);
     lv_obj_set_size(inner, 176, 176);
     lv_obj_set_pos(inner, 32, 80);
-    lv_obj_set_style_bg_color(inner, lv_color_hex(0x0E0E10), 0);
-    lv_obj_set_style_bg_grad_color(inner, lv_color_hex(0x17171B), 0);
-    lv_obj_set_style_bg_grad_dir(inner, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_color(inner, ui_tint(XK_COLOR_MEDIA, LV_OPA_10), 0);
     lv_obj_set_style_bg_opa(inner, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(inner, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_color(inner, lv_color_hex(0x232327), 0);
+    lv_obj_set_style_border_color(inner, lv_color_hex(XK_COLOR_BORDER), 0);
     lv_obj_set_style_border_width(inner, 1, 0);
     lv_obj_clear_flag(inner, LV_OBJ_FLAG_CLICKABLE);
 
-    /* 主题蓝指示圆点 */
+    /* 功能色指示圆点 */
     d->dot = lv_obj_create(p->root);
     lv_obj_remove_style_all(d->dot);
     lv_obj_set_size(d->dot, 12, 12);
-    lv_obj_set_style_bg_color(d->dot, lv_color_hex(XK_COLOR_ACCENT), 0);
+    lv_obj_set_style_bg_color(d->dot, lv_color_hex(XK_COLOR_MEDIA), 0);
     lv_obj_set_style_bg_opa(d->dot, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(d->dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_clear_flag(d->dot, LV_OBJ_FLAG_CLICKABLE);
@@ -287,6 +298,8 @@ static void pg_playground_create(page_t *p)
     lv_label_set_text(d->label_value, "0");
     lv_obj_align(d->label_value, LV_ALIGN_CENTER, 0, 4);
 
+    d->label_count = ui_text(p->root, &lv_font_montserrat_14, XK_COLOR_MEDIA, "", LV_ALIGN_CENTER, 0, -46);
+    d->unit = ui_text(p->root, &lv_font_msyh_16, XK_COLOR_GRAY, "当前档位", LV_ALIGN_CENTER, 0, 53);
     pg_apply_mode(d);
     d->timer = lv_timer_create(pg_playground_timer, 50, d);
 
@@ -327,6 +340,7 @@ static void pg_playground_on_resume(page_t *p)
 }
 
 const page_ops_t pg_playground_ops = {
+    .data_size = sizeof(pg_data_t),
     .create = pg_playground_create,
     .destroy = pg_playground_destroy,
     .on_rotate = pg_playground_on_rotate,

@@ -1,7 +1,14 @@
 menu "Knob Input"
 
+    config KNOB_PRESS_ENABLE
+        bool "R4.6 knob press on GPIO42 (active low)"
+        default y
+        help
+            SW3, SW4 and SW5 share KNOB_SW_N. Disable on boards
+            using GPIO42 for another function.
+
     config KNOB_INPUT_POLL_MS
-        int "Knob position poll interval (ms)"
+        int "Knob input poll interval (ms)"
         default 5
         range 1 50
 

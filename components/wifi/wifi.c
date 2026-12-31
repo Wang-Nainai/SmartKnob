@@ -1,4 +1,5 @@
 #include "wifi.h"
+#include <stdatomic.h>
 #include "app_state.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -24,17 +25,19 @@ static wifi_callback_t s_on_disconnected = NULL;
 static esp_ip4_addr_t s_ip_addr;
 static volatile bool s_ever_connected = false;   /* 本次开机是否连上过(事件任务写) */
 
-/* SoftAP 配网回退状态 (跨任务读: 事件任务写/LVGL 读, 用 volatile) */
-static volatile bool s_ap_active = false;
-static volatile bool s_ap_switching = false;   /* 正在向 APSTA 切换: DISCONNECTED 不重连 */
+/* 切换权由事件、主任务和网页重配共享。 */
+static atomic_bool s_ap_active = false;
+static atomic_bool s_ap_switching = false;   /* 正在向 APSTA 切换: DISCONNECTED 不重连 */
 static char s_ap_ssid[33] = "SmartKnob";
 static esp_netif_t *s_ap_netif = NULL;
 
 static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (!s_ap_switching) esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupClearBits(s_wifi_event, WIFI_CONNECTED_BIT);
+        s_ip_addr.addr = 0;
         s_retry_num++;
         if (s_retry_num == 1 || s_retry_num % 5 == 0) {
             ESP_LOGI(TAG, "STA reconnect attempt %d", s_retry_num);
@@ -98,7 +101,7 @@ static void wifi_read_cfg(char *ssid, size_t ssid_len, char *pass, size_t pass_l
     }
 }
 
-static void wifi_apply_config(void)
+static esp_err_t wifi_apply_config(void)
 {
     wifi_config_t wifi_config = {
         .sta = {
@@ -108,12 +111,17 @@ static void wifi_apply_config(void)
     char ssid[33] = {0};
     char pass[65] = {0};
     wifi_read_cfg(ssid, sizeof(ssid), pass, sizeof(pass));
-    strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password, pass, sizeof(wifi_config.sta.password) - 1);
+    /* IDF 的 SSID 数组为定长 32 字节，满长时没有额外终止位。 */
+    memcpy(wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
+    memcpy(wifi_config.sta.password, pass, sizeof(wifi_config.sta.password));
     /* AP 配网期间保持 APSTA, 避免杀掉热点 */
-    ESP_ERROR_CHECK(esp_wifi_set_mode(s_ap_active ? WIFI_MODE_APSTA : WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "STA config failed: %s", esp_err_to_name(err));
+        return err;
+    }
     ESP_LOGI(TAG, "connecting to SSID: %s", ssid);
+    return ESP_OK;
 }
 
 void wifi_init(void)
@@ -150,6 +158,7 @@ void wifi_init(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, NULL));
 
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     wifi_apply_config();
     ESP_ERROR_CHECK(esp_wifi_start());
     /* 关闭 modem 省电: 默认省电模式下入站 TCP(SYN)常被漏收,
@@ -159,10 +168,18 @@ void wifi_init(void)
 
 void wifi_reconnect_with_config(void)
 {
-    wifi_apply_config();
+    /* 正在关联时 set_config 会返回 ESP_ERR_WIFI_STATE。先暂停自动重连。 */
+    /* HTTP 任务不与切换中的 AP 抢占配置。 */
+    for (int i = 0; s_ap_switching && i < 20; i++) vTaskDelay(pdMS_TO_TICKS(50));
+    if (atomic_exchange(&s_ap_switching, true)) {
+        ESP_LOGW(TAG, "AP transition busy; saved STA settings apply on reboot");
+        return;
+    }
     xEventGroupClearBits(s_wifi_event, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
     s_retry_num = 0;
     esp_wifi_disconnect();
+    wifi_apply_config();
+    s_ap_switching = false;
     esp_wifi_connect();
 }
 
@@ -220,12 +237,13 @@ void wifi_ap_fallback_start(void)
     strncpy((char *)ap_config.ap.ssid, s_ap_ssid, sizeof(ap_config.ap.ssid) - 1);
     ap_config.ap.ssid_len = strlen(s_ap_ssid);
 
+#if CONFIG_WIFI_AP_FALLBACK_ENABLE
     if (strlen(CONFIG_WIFI_AP_PASSWORD) > 0) {
         strncpy((char *)ap_config.ap.password, CONFIG_WIFI_AP_PASSWORD, sizeof(ap_config.ap.password) - 1);
         ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
     }
+#endif
 
-    /* 先置标志再动硬件: GOT_IP 事件若在配置期间到达, stop 路径能正确执行 */
     /* 内存预检: SoftAP attach 在闭源库内分配失败不会返回错误而是直接 NULL
      * 解引用崩溃(eb alloc fail -> hostap_attach panic), 只能靠不发起来防 */
     uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -233,15 +251,17 @@ void wifi_ap_fallback_start(void)
         ESP_LOGE(TAG, "AP start skipped: internal largest=%u too small (avoid blob crash)", largest);
         return;
     }
-    app_state_set_ap(true, s_ap_ssid, "192.168.4.1");
-    s_ap_active = true;
+    if (atomic_exchange(&s_ap_switching, true)) return;
+    if (wifi_is_connected()) {
+        s_ap_switching = false;
+        return;
+    }
 
     /* 关键: STA 可能正处于重连风暴中(auth 失败/coex 策略刚生效),
      * 此时直接 esp_wifi_set_mode(APSTA) 会在闭源库内崩溃
      * (eb 分配失败 -> NULL 解引用, 实测 ieee80211_hostap_attach panic)。
      * 先断开 STA 让协议栈收敛, 再切换模式; 失败也不 abort, 回滚即可。
      * 切换窗口内 DISCONNECTED 事件不重连(门控), 由 STA_START 事件恢复 */
-    s_ap_switching = true;
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(300));
 
@@ -256,14 +276,17 @@ void wifi_ap_fallback_start(void)
     }
     err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
     if (err != ESP_OK) {
-        esp_wifi_set_mode(WIFI_MODE_STA);
-        s_ap_active = false;
+        /* 配置失败且驱动无法退回 STA 时保留实际热点状态，供主任务重试关闭。 */
+        bool active = esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK;
+        app_state_set_ap(active, active ? s_ap_ssid : NULL, NULL);
+        s_ap_active = active;
         s_ap_switching = false;
-        app_state_set_ap(false, NULL, NULL);
         esp_wifi_connect();
         ESP_LOGE(TAG, "AP config failed: %s", esp_err_to_name(err));
         return;
     }
+    app_state_set_ap(true, s_ap_ssid, "192.168.4.1");
+    s_ap_active = true;
     s_ap_switching = false;
     esp_wifi_connect();   /* APSTA 布局完成: 显式恢复 STA 关联 (幂等) */
     ESP_LOGW(TAG, "AP fallback ON: ssid=%s ip=192.168.4.1 (web config)", s_ap_ssid);
@@ -279,19 +302,17 @@ void wifi_ap_fallback_start(void)
 
 void wifi_ap_fallback_stop(void)
 {
-    if (!s_ap_active) {
-        return;
-    }
-    s_ap_active = false;
-    app_state_set_ap(false, NULL, NULL);
-    /* 在 GOT_IP 事件任务上下文调用: 不得 abort —— 模式切换时序敏感,
-     * 失败记录日志, 下次断线/重连流程自愈 */
+    if (!s_ap_active || atomic_exchange(&s_ap_switching, true)) return;
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "AP->STA mode switch failed: %s (0x%X)",
-                 esp_err_to_name(err), (unsigned)err);
+    if (err == ESP_OK) {
+        app_state_set_ap(false, NULL, NULL);
+        s_ap_active = false;
+        ESP_LOGI(TAG, "AP fallback OFF (STA connected)");
+    } else {
+        ESP_LOGE(TAG, "AP->STA failed, retry while connected: %s", esp_err_to_name(err));
     }
-    ESP_LOGI(TAG, "AP fallback OFF (STA connected)");
+    s_ap_switching = false;
+    if (!wifi_is_connected()) esp_wifi_connect();
 }
 
 bool wifi_ap_is_active(void)

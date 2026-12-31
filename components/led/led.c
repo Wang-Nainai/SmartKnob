@@ -46,10 +46,7 @@ void led_set_color(uint8_t r, uint8_t g, uint8_t b)
         return;   /* 未初始化 */
     }
     xSemaphoreTake(s_led_mux, portMAX_DELAY);
-    uint8_t pixels[3];
-    pixels[0] = g;
-    pixels[1] = b;
-    pixels[2] = r;
+    uint8_t pixels[3] = {g, r, b};  /* R4.6 WS2812B-2020-V6 */
 
     rmt_transmit_config_t tx_config = {
         .loop_count = 0,
@@ -63,8 +60,10 @@ void led_set_color(uint8_t r, uint8_t g, uint8_t b)
 void led_set_hsv(uint16_t h, uint8_t s, uint8_t v)
 {
     h %= 360;
-    uint32_t rgb_max = v * 2.55f;
-    uint32_t rgb_min = rgb_max * (100 - s) / 100.0f;
+    if (s > 100) s = 100;
+    if (v > 100) v = 100;
+    uint32_t rgb_max = (v * 255U + 50U) / 100U;
+    uint32_t rgb_min = rgb_max * (100U - s) / 100U;
 
     uint32_t i = h / 60;
     uint32_t diff = h % 60;

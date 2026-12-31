@@ -1,5 +1,7 @@
 # SmartKnob 软件架构
 
+R4.6 逐项检查、测试边界和首测注意事项见 [软件审计报告](SOFTWARE_AUDIT.md)。
+
 本文档以当前仓库中的实际代码、`sdkconfig`、Kconfig 和组件依赖为准，描述 SmartKnob 的真实软件架构、重要设计决策、当前实现状态和防回退约束。
 
 文档状态标记：
@@ -15,12 +17,12 @@
 
 SmartKnob 是一台可联网的力反馈智能旋钮，当前软件提供四类能力：
 
-1. 本地终端：LVGL UI、BLDC 力反馈、触摸交互、环境监测、设置和系统监控。
+1. 本地终端：LVGL UI、BLDC 力反馈、触摸交互、环境监测、设置和系统信息。
 2. PC 控制器：通过 BLE HID 提供音量、媒体控制、鼠标滚轮和相对鼠标移动接口。
 3. Home Assistant 控制器：使用 MQTT、HA MQTT Discovery、动作触发器和下行命令。
 4. 浏览器管理台：提供 WiFi/MQTT 配置、状态、环境历史、OTA、重启和恢复出厂入口。
 
-设备没有物理按键，交互基础是旋钮旋转、触摸、水平和垂直触摸手势，以及受页面白名单约束的快速逆时针甩动返回。
+R4.6 支持旋钮旋转、按压确认、触摸及滑动手势。快速逆时针甩动返回仍受页面白名单约束。
 
 ---
 
@@ -38,6 +40,7 @@ SmartKnob 是一台可联网的力反馈智能旋钮，当前软件提供四类�
 | 触摸 | XPT2046，与 LCD 共用 SPI2，片选 GPIO14，SPI 1 MHz |
 | 电机 | 2804 BLDC，7 极对，SimpleFOC 3PWM，供电 12 V，电压限幅 5 V |
 | 编码器 | MT6701 ABZ，A=GPIO7，B=GPIO4，PPR=1024，硬件四倍频 CPR=4096 |
+| 旋钮按压 | SW3、SW4、SW5 并联，KNOB_SW_N 接 U1 第 35 脚 GPIO42，R24 10 kΩ 上拉到 3.3 V |
 | 环境传感器 | SCD40，I2C0，100 kHz，SDA=GPIO5，SCL=GPIO6 |
 | 状态灯 | WS2812，RMT，GPIO48 |
 
@@ -48,6 +51,7 @@ LCD 引脚：SCLK=GPIO12，MOSI=GPIO11，MISO=GPIO13，DC=GPIO9，RST=GPIO8，CS
 - 自研 XPT2046 裸驱动采用该面板实际接线约定的命令字：`0xD0` 读横轴 X，`0x90` 读纵轴 Y。
 - 当前 `sdkconfig` 为 `TOUCH_SWAP_XY=n`、`TOUCH_MIRROR_X=y`、`TOUCH_MIRROR_Y=y`，用于未经过四点校准时的基础映射。
 - 触摸校准由 `pg_tcal` 完成，以 `x' = a*rx + b*ry + c`、`y' = d*rx + e*ry + f` 做最小二乘仿射拟合，4 点残差超过 30 px 则重来。
+- 校准页由输入定时器每 20 ms 检查原始触摸状态，使用无界无制动模式，旋转累计 12 格可跳过。保存失败时矩阵只对本次开机有效。
 - 校准矩阵以 blob `m6` 存储在 NVS namespace `touchcal`。
 - 开机若存在有效触摸校准，直接加载；否则启动页进入四点校准向导。
 - 触摸轮询发生在 LVGL indev 回调中，与 LVGL 刷屏处于同一任务，避免跨任务并发访问同一 SPI 总线。
@@ -62,12 +66,13 @@ main
   ├─ app_state       环境/WiFi/AP 共享只读快照
   ├─ display         ST7789 + XPT2046 + LVGL port
   ├─ ui              page_mgr + pages + status bar + font
-  ├─ input           motor snapshot -> knob_event_t
+  ├─ input           motor snapshot + KNOB_SW_N -> knob_event_t
   ├─ motor           BLDCMotor 唯一所有者 + haptic command queue
   ├─ scd40           CO2/温度/湿度采集
   ├─ env_hist        PSRAM 双环形历史缓冲
   ├─ wifi            STA 无限重连 + SoftAP 配网回退
   ├─ blehid          NimBLE BLE HID
+  ├─ hass_cfg        设备槽位解析及 NVS 存储
   ├─ mqtt_ha         MQTT / HA Discovery / 下行命令
   ├─ webcfg          HTTP + NVS 配置 + OTA
   └─ led             WS2812 状态灯
@@ -84,7 +89,7 @@ MT6701 ABZ
    ↓
 motor_task(core1)
    ↓ volatile position/mode/seq snapshot
-input_task(core0)
+input_task(core0) ← GPIO42
    ↓ knob_event_t + event queue
 LVGL task(core0)
    ↓ page_mgr -> 当前 page
@@ -101,7 +106,7 @@ app_state 快照  +  MQTT 遥测  +  env_hist PSRAM 环形缓冲
 UI 环境页       Home Assistant      设备趋势图 / Web 趋势图
 ```
 
-所有跨任务 Motor 控制都通过 Motor 命令队列 `s_cmd_queue`，所有跨任务 Motor 状态读取都通过 volatile 快照和序列号。
+普通跨任务电机命令经 `s_cmd_queue` 投递，暂停请求使用独立的原子序号。输入任务通过位置快照和模式序列号同步旋转基准。
 
 ### 4.1 当前启动顺序
 
@@ -110,15 +115,17 @@ nvs_flash_init
   ↓
 app_state_init
   ↓
+env_hist_init
+  ↓
 led_init
   ↓
 display_init
   ↓
 motor_init
   ↓
-smartknob_ui_init
-  ↓
 knob_input_init
+  ↓
+smartknob_ui_init
   ↓
 scd40_init + periodic measurement + scd40_task
   ↓
@@ -134,7 +141,7 @@ wifi_wait_connected / SoftAP fallback
   ↓
 mqtt_ha_init
   ↓
-主循环 heap 水位监控
+主循环检查 heap 水位，每 400 ms 推进 MQTT 发现
 ```
 
 WiFi 驱动必须先于 BLE 初始化，避免 BLE 先占用内部 DMA 内存导致 `esp_wifi_init()` 的 `NO_MEM` 崩溃。HTTP server 由 `app_main` 启动，不放在 WiFi 事件回调中。
@@ -160,21 +167,7 @@ WiFi 驱动必须先于 BLE 初始化，避免 BLE 先占用内部 DMA 内存导
 
 `components/motor/motor.cpp` 同时拥有硬件对象和当前 haptic 配置。
 
-唯一允许触碰 SimpleFOC 对象的任务：
-
-```text
-motor_task
-```
-
-唯一任务内部操作：
-
-```text
-motor.loopFOC()
-motor.move()
-motor.init()
-motor.initFOC()
-motor.PID_velocity.*
-```
+启动时由 `app_main` 调用 `motor_init()` 完成驱动初始化、`motor.init()` 和 `motor.initFOC()`。启动电机任务后，只有 `motor_task` 更新 FOC、目标力矩和 PID 参数。ABZ 中断负责更新编码器计数。
 
 其他组件只能通过 `include/motor.h` 中的 API 投递命令或读取快照。
 
@@ -194,7 +187,7 @@ MOTOR_CMD_SET_MODE
 MOTOR_CMD_SET_MODE_RANGE
 MOTOR_CMD_SET_POSITION
 MOTOR_CMD_SHAKE
-MOTOR_CMD_DISABLE
+MOTOR_CMD_DISABLE（由电机任务在检测到停机序号改变时内部合成）
 ```
 
 公共 API：
@@ -207,7 +200,7 @@ motor_shake
 motor_disable
 ```
 
-命令入队由任意任务调用。`post_cmd()` 最终执行 `xQueueSend(..., pdMS_TO_TICKS(20))`，队列满时最多等待 20 ms 后记录 warning 并丢命令。因此它是有界等待，不是严格意义上的零等待非阻塞 API；当前 20 ms 是需要在实时性审计中关注的边界。
+普通命令由各任务调用 `post_cmd()`，队列满时最多等待 20 ms，失败后记录日志。每轮最多消费 8 条，留出 FOC 更新时间。`motor_disable()` 独立递增原子序号。电机任务在处理队列时和进入 FOC 前检查序号，旧序号的命令被丢弃，后续新的模式命令仍会恢复力反馈。网页标注为“暂停力反馈”，不承诺断电、硬件关断或上锁。
 
 Motor 对外状态：
 
@@ -231,7 +224,7 @@ motor_get_mode_seq
 | 优先级 | 2 |
 | 栈 | 4096 字节 |
 | 调度周期 | 约 1 ms，`vTaskDelay(pdMS_TO_TICKS(1))` |
-| 每周期顺序 | 排空命令队列 -> `loopFOC()` -> disable/shake/haptic |
+| 每周期顺序 | 检查停机序号并最多处理 8 条命令 -> `loopFOC()` -> disable/shake/haptic |
 
 `app_main`、LVGL、Input、SCD40 均固定在 core0；NimBLE host 和 WiFi task 也配置在 core0。Motor 独占 core1 是当前实时隔离策略。
 
@@ -269,7 +262,7 @@ motor_get_mode_seq
 | 怠速回中 | EWMA alpha=0.001，速度阈值 0.05 rad/s，500 ms 后开始，最大 5 度，中心修正 alpha=0.0005 |
 | Shake | 非阻塞状态机 `SHAKE_POS -> SHAKE_NEG -> SHAKE_IDLE` |
 | Shake 去重 | 正在抖动时忽略新请求 |
-| Shake 高速抑制 | 速度大于 15 rad/s 时忽略 Shake，避免对抗快转 |
+| Shake 高速抑制 | 脉冲期间通过 move() 更新速度，超过 15 rad/s 时终止 Shake |
 | Disable | 置 `motor_control_enabled=false`，清 Shake 并 `move(0)` |
 | Disable 退出 | 下一次模式切换会重新 `motor_control_enabled=true` |
 
@@ -296,7 +289,7 @@ cal  blob {magic u16=0x4B4D, ver u8=2, dir i8}  单条目原子写入
 启动行为：
 
 1. `mcal/cal` 存在且有效：预置 `sensor_direction` 后执行 `initFOC()`，跳过方向探测（约 2 秒），零电角由 `alignSensor()` 重新锚定。开机时间约 1.5 秒。
-2. 无有效存档：执行 `initFOC()` 全流程校准。方向探测的极对数校验（`pp_check_result`）失败时不保存，下次开机重试全流程。
+2. 无有效存档：执行 `initFOC()` 全流程校准。方向探测的极对数校验（`pp_check_result`）失败时不保存，停用驱动并返回初始化错误，下次开机重试全流程。
 3. 设置页“重新校准”双击确认后调用 `motor_clear_calibration()`，擦除整个 `mcal` namespace，随后重启执行全流程校准。
 
 禁止恢复“预置 NVS 中的 zero_electric_angle 跳过零电角测量”的做法；除非改用带 Z 索引或绝对式接口（I2C），否则零电角必须每次开机重新锚定。
@@ -314,11 +307,11 @@ MT6701 ABZ
    ↓
 motor_task 内部 Encoder
    ↓ motor snapshot
-input_task
+input_task ← GPIO42
    ↓
 knob_event_t
    ↓ FreeRTOS queue
-LVGL task -> page_mgr -> 当前页面 on_rotate(steps)
+LVGL task -> page_mgr -> 当前页面 on_rotate / on_press / on_click / on_back
 ```
 
 Input 使用 `motor_get_position()` 和 `motor_get_mode_seq()`，不直接访问编码器。
@@ -328,9 +321,9 @@ Input 使用 `motor_get_position()` 和 `motor_get_mode_seq()`，不直接访问
 | 项目 | 当前值 |
 |---|---|
 | 轮询周期 | `CONFIG_KNOB_INPUT_POLL_MS=5` |
-| 事件队列长度 | `CONFIG_KNOB_INPUT_QUEUE_LEN=16` |
-| 事件类型 | `KNOB_EVENT_ROTATE` |
-| `steps` | 相对上次采样位置差；正值为顺时针，负值为逆时针 |
+| 事件队列长度 | 旋转 `CONFIG_KNOB_INPUT_QUEUE_LEN=16`，按键独立 4 槽，按采样时间合并，时间相同时按键优先 |
+| 事件类型 | `KNOB_EVENT_ROTATE`、`KNOB_EVENT_PRESS`、`KNOB_EVENT_SHORT`、`KNOB_EVENT_LONG` |
+| `steps` | 旋转为相对上次采样位置差，顺时针为正，逆时针为负。按压为 0 |
 | 时间戳 | `esp_timer_get_time()` 的毫秒值 |
 
 一次采样中跨越多个档位会作为一个含多步的 `steps` 事件发送。
@@ -347,8 +340,8 @@ seq2 = motor_get_mode_seq()
 
 若 `seq1 != seq2` 或 `seq1 != last_seq`：
 
-1. 重新读取位置和序列号。
-2. 清空输入事件队列。
+1. 重新同步位置和序列号。两次序列号不一致时，下一次稳定快照只用于建立基准。
+2. 仅清空旋转队列，保留按压事件。
 3. 不向上层发送 delta。
 
 页面切换时 page_mgr 调用 `knob_input_reset()`；Motor 在模式切换或位置强制设置时递增 `snap_seq`。两套机制共同防止：
@@ -358,6 +351,27 @@ seq2 = motor_get_mode_seq()
 - 动画期间残留输入被新页面消费。
 
 禁止用未经分析的 `steps = 0` / `delta = 0` 补丁掩盖状态同步问题。
+
+### 7.4 R4.6 旋钮确认和返回
+
+默认启用 `CONFIG_KNOB_PRESS_ENABLE`。任意触点闭合都会把 GPIO42 拉低，固件无法区分单颗开关。Input 任务每 5 ms 采样，电机未就绪时仍处理按压。上电和输入重置后先等待高电平稳定 40 ms，再接受持续 20 ms 的低电平。按下发 PRESS。稳定按住达 650 ms 发一次 LONG，否则稳定松开后发 SHORT，松开去抖时间不计入按住时长。转场清除尚未完成的按压。以上时间是固件初值，需结合托架和垫片实测。
+
+背光由 LVGL 任务每轮处理完输入后对照最近活动时间检查。网页和本地背光设置共用独立锁。选择常亮时立即恢复亮度。
+
+LVGL 每 20 ms 读取输入并通知屏幕活动。屏幕熄灭时按压会唤醒并按当前页面处理。触屏仍按住时以触摸为准。启动页、主菜单和触摸校准页不执行返回。转场起止清空输入和甩动累计，按住跨页需要先松开。
+
+主菜单在 PRESS 时用 `on_press` 进入焦点对应页面，和触摸共用入口。按住跨页不会把这次按压传进电脑。S-Dial 的 `on_click` 只响应在本页开始的短按或长按。其余页面保留原行为，设置编辑按压撤销，点按编辑区保存，家居控制和工厂触摸测试按压先退回列表。
+
+| S-Dial 操作 | 动作 |
+|---|---|
+| 短按旋钮 | 松开后发送播放/暂停。未连接时不发送、不补发 |
+| 长按旋钮 650 ms | 切换一次模式。顺序为音量、滚轮、表盘、切歌，再回到音量 |
+| 旋转 | 音量加减、上下滚动、Windows 表盘旋转或切换曲目。顺时针对应增大、向下、正向或下一首 |
+| 连续快速逆转 | 350 ms 内连续逆转 10 格回主菜单。触屏按住时不启用 |
+| 屏幕操作 | 点击模式名切换，长按模式名直达表盘。点两侧符号单步操作，短暂高亮只表示本机操作方向。表盘模式长按屏幕中央键调用 Windows 菜单。点左上角返回 |
+
+首次使用默认音量。保留原有 `pcdial_mode2` 数字映射和旧键迁移，不覆盖已有选择。模式切换时保存选择并清空积压旋转。电脑端不回传实际播放状态。
+
 
 ---
 
@@ -371,6 +385,8 @@ seq2 = motor_get_mode_seq()
 create
 destroy
 on_rotate
+on_press
+on_click
 on_back
 on_tick
 on_resume
@@ -388,7 +404,7 @@ pm_busy
 pm_depth
 ```
 
-进入页面时 page_mgr 创建根对象并调用 `create`；退出时调用 `destroy`，然后删除根 LVGL 对象。状态栏返回按钮只在页面栈深度大于 1 时显示。
+进入页面时 page_mgr 创建根对象并调用 `create`。退出时先删除根 LVGL 对象，再调用 `destroy`。状态栏返回按钮只在页面栈深度大于 1 时显示。
 
 ### 8.2 页面生命周期
 
@@ -427,12 +443,13 @@ pg_factory
 
 ```text
 窗口：350 ms
-累计：逆时针 >= 10 steps
+累计：连续逆时针最近 10 格的采样时间首尾相差不超过 350 ms，正转或换页清零
 ```
 
 当前只允许以下页面对 `on_back` 触发甩动返回：
 
 ```text
+PAGE_PCDIAL
 PAGE_ENV
 PAGE_HASS
 PAGE_SETTING
@@ -440,6 +457,8 @@ PAGE_SYSINFO
 PAGE_FACTORY
 PAGE_APCFG
 ```
+
+S-Dial 先缓存最多 9 格逆转。停顿达到 100 ms 视为一段结束，反向或超过窗口的非手势输入交给当前控制模式。命中返回时丢弃候选格数，清空待发动作。其他浏览页继续实时响应旋转。触屏按住期间不触发甩动。
 
 `flick_block` 当前用于：
 
@@ -453,11 +472,11 @@ PAGE_APCFG
 - 普通页面左右横滑会执行 `on_back`。
 - `pg_pcdial` 横滑映射音量，上下滑映射鼠标滚轮。
 - `pg_tcal` 禁用普通手势，触摸只用于采样校准点。
-- 手势通过 LVGL `LV_EVENT_GESTURE` 产生，并调用 `lv_indev_reset()` 取消当前按压，避免手势再触发 `CLICKED`。
+- 手势通过 LVGL `LV_EVENT_GESTURE` 产生，由页面根和状态栏截住冒泡，再调用 `lv_indev_reset()` 和 `lv_indev_wait_release()` 取消当前按压并等待释放。
 
 ### 8.5 状态栏
 
-状态栏高度 22 px，位于 top layer，包含：
+状态栏位于顶层，高度 24 px。它按以下顺序显示导航和连接信息。
 
 ```text
 返回按钮
@@ -468,16 +487,24 @@ MQTT
 时间
 ```
 
-当前颜色语义：
+连接与时钟的显示规则如下。
 
 | 元素 | 当前实现 |
 |---|---|
 | 时间 | 有效时间显示 `HH:MM`，未同步时显示 `--:--` |
 | WiFi | 已连接白色；未连接灰色 |
 | MQTT | 已连接白色；客户端已配置但未连接红色；未配置灰色 |
-| Bluetooth | 已连接蓝色；未连接灰色 |
+| Bluetooth | 已连接白色，未连接灰色 |
 
 当前 WiFi 图标没有区分“未配置”和“已配置但连接失败”，两者都显示灰色。只有 MQTT 使用了红/灰区分。
+
+#### 屏幕配色
+
+实体屏的色板集中在 components/ui/include/page_mgr.h。主菜单、设备列表与设置列表共用深色底和灰白文字。焦点行显示功能色图标、说明和箭头，未选中项保留少量同色调。二级页返回箭头与主要控件沿用入口颜色。扫码区保留黑白对比。
+
+- 家居与环境共用薄荷青。空调的青色边框与填充标明旋钮控制项，另一个参数保留灰色读数。灯光开关用深青色轨道和滑块位置表示开启，灯泡亮起时显示暖色光线。
+- S-Dial 和手感页使用淡紫色。手感页保留刻度和越界红弧。设置与系统页采用冰蓝色，亮度与熄屏时长共用直线量程条，通过名称、图标和单位区分。
+- 环境页沿用原有七档文案。等级标识和量条使用绿、琥珀、红三色，读数在最高警告色组变红。趋势线统一用薄荷青色，曲线标题注明指标。无实时数据时读数与徽标显示灰色。
 
 ### 8.6 页面列表
 
@@ -485,11 +512,11 @@ MQTT
 |---|---|
 | `pg_startup` | SmartKnob 启动动画；2 秒后根据触摸校准状态进入 `pg_tcal` 或 `pg_menu` |
 | `pg_menu` | 6 项三副本无限循环菜单；触摸滑动和旋钮切换焦点，点击进入 |
-| `pg_pcdial` | BLE HID 电脑控制；单击模式键循环 切歌(默认)/音量/滚轮/表盘 四种模式，中央短按=播放暂停、表盘模式长按=弹 Windows 系统圆盘菜单，上一首/下一首恒可用；触摸手势横滑=音量、竖滑=滚轮；配对状态显示 |
+| `pg_pcdial` | BLE HID 电脑控制；长按旋钮或点模式键循环音量（首次默认）/滚轮/表盘/切歌四种模式，中央短按=播放暂停、表盘模式长按=弹 Windows 系统圆盘菜单，上一首/下一首恒可用；触摸手势横滑=音量、竖滑=滚轮；配对状态显示 |
 | `pg_playground` | 13 种 Motor 手感试玩；点击切换模式，Apple 风格圆盘（有界=量程窗内填充弧+端点红弧，无界=圆点绕全周） |
-| `pg_hass` | 真实设备循环列表：卧室灯/客厅灯/过道灯（开/关两档，旋转点击同效）+ 卧室空调（点图标圆底切温度/风速模式，旋转=每度一档/风速四象限）；控制视图为 Apple 风格表盘（温度=比例填充弧，开/关与风速=圆点定位） |
-| `pg_env` | CO2、温湿度、等级卡和 2 小时趋势图；旋转或点击切换 CO2/温度/湿度 |
-| `pg_setting` | 亮度、熄屏时长、系统监控、蓝牙清除配对、Motor 重新校准 |
+| `pg_hass` | 可配置 1 至 6 台设备。一两台时只显示一份。灯光有独立开关，空调分为电源、目标温度和四档风速。旋钮控制青色边框所示项目 |
+| `pg_env` | CO2、温湿度、等级卡和 2 小时趋势图；旋转或点击切换 CO2/温度/湿度。按开机秒数显示近两小时记录，超过 90 秒的缺口不连线，独立采样点也可见 |
+| `pg_setting` | 亮度和熄屏时长用直线量程显示。清除蓝牙配对和电机重新校准均需两次点击确认 |
 | `pg_sysinfo` | 版本、IP、MQTT、运行时长、熄屏配置、构建时间、Web 地址和工厂测试入口 |
 | `pg_apcfg` | SoftAP 配网页；显示热点名、访问 URL 和二维码 |
 | `pg_tcal` | 四点触摸校准；旋钮累计 12 格可跳过 |
@@ -527,7 +554,7 @@ src/lv_conf_kconfig.h:    CLIB 分支 → CONFIG_LV_USE_STDLIB_MALLOC = LV_STDLI
 ### 9.2 运行时验证状态
 
 - 编译验证：redefined 警告消失，bin 尺寸变化符合 builtin 池移除预期。
-- 运行验证（硬件待确认）：页面叠加场景不再出现 64 KB 池 OOM 死循环；
+- 运行验证（硬件待确认）：需检查反复页面叠加后是否仍存在内存分配失败；
   `LV_USE_MEM_MONITOR`（builtin 专用）当前无意义，勿依据它判断。
 
 ### 9.3 禁止回退
@@ -573,13 +600,12 @@ src/lv_conf_kconfig.h:    CLIB 分支 → CONFIG_LV_USE_STDLIB_MALLOC = LV_STDLI
 
 ```text
 pop 动画 ready 回调（pm_pop_anim_done）
-  ↓ 仅摘出栈顶引用、结束 pm_animating
+  ↓ 转场保持忙碌，暂不接收新输入
 lv_async_call(pm_pop_finish_cb, p)
-  ↓ 下一拍执行（动画链表已完全处理完）
-pm_delete_page（先删对象树 → 后释放页面数据，已核对 12 个页面 destroy
-  均不访问 p->root）
+  ↓ 下一拍执行。异步调用分配失败时由现有 LVGL 输入定时器接手
+pm_delete_page（先删对象树 → 后释放页面数据）
   ↓
-恢复新栈顶页面 on_resume + knob_input_reset
+恢复新栈顶页面 on_resume + reset_page_input，结束 pm_animating
 ```
 
 防回退要点：
@@ -592,13 +618,16 @@ pm_delete_page（先删对象树 → 后释放页面数据，已核对 12 个页
 
 ## 11. 字体系统
 
+标题使用 20 px 粗体子集，动态设备名仍用 16 px 字库，图标为 30 px 和 80 px 两组原创单色字形。运行时由控件赋色，无需加载 SVG 文件。需要更改固定标题或图标时，修改 tools/gen_panel_icons.py 的字符集或路径，安装 Pillow、PyMuPDF 后运行 python -B tools/gen_panel_icons.py。工程已包含生成的 C 文件和头文件，正常编译无需重新生成。
+
+
 当前字库：
 
 ```text
 lv_font_msyh_16
 字体源：Microsoft YaHei 16 px
 格式：LVGL FMT_TXT / PLAIN 4bpp / SPARSE_TINY
-当前字形数：294
+当前字形数：386
 line_height：22
 base_line：5
 ```
@@ -625,14 +654,7 @@ components/ui/smartknob_ui.c
 components/motor/motor.cpp
 ```
 
-`check_glyphs.py` 当前只扫描：
-
-```text
-components/ui/pages/*.c
-components/ui/smartknob_ui.c
-```
-
-因此生成器包含 Motor 模式文案，但覆盖率检查没有覆盖 `motor.cpp`。这是当前工具链缺口，不应误认为校验脚本覆盖了全部动态文案。
+`check_glyphs.py` 与生成器通过 `tools/ui_strings.py` 读取相同范围的代码字符串，忽略注释，识别 UTF-8 十六进制转义。网页自定义设备名称属于动态输入，不保证每个汉字都有对应字形。
 
 修改中文或特殊字符后必须：
 
@@ -641,7 +663,7 @@ components/ui/smartknob_ui.c
 3. 运行 `python tools/check_glyphs.py`。
 4. 重新编译并检查缺字。
 
-当前校验结果：源码已使用 CJK 字符 175 个，当前字库覆盖 294 字形，检查通过。
+本轮扫描到 223 个 CJK 字符。16 px 正文字库包含 462 个字形。Web 打包时从同一字库读取支持字符。
 
 ---
 
@@ -688,13 +710,13 @@ SCD40 测量周期通常为约 5 秒；软件轮询为 2 秒，只有 `data_read
 
 `app_state` 是环境数据和 WiFi/AP 状态的跨任务只读快照：
 
-- SCD40 任务写入 `co2_ppm`、`temperature_c`、`humidity_pct`、`has_data`。
+- SCD40 任务写入 CO₂、温湿度和采样时刻。当前配置下，距上次有效采样达到 30 秒后，读取快照时 `has_data=false`。对慢轮询配置取 30 秒与 3 个轮询间隔中较大者。数值字段保留上次读数，调用者需要检查有效位。
 - UI、MQTT、Web 和工厂测试读取环境快照。
 - WiFi 状态和 SoftAP SSID/IP 也由该组件保存，AP 字符串字段由临界区保护。
 
 ### 12.3 env_hist
 
-历史缓冲首次使用时优先从 PSRAM 分配；PSRAM 不可用时回退普通 calloc。
+历史缓冲由 app_main 启动时调用 `env_hist_init()`，优先从 PSRAM 分配；PSRAM 不可用时回退普通 calloc。
 
 | 缓冲 | 当前容量 | 当前采样间隔 | 用途 |
 |---|---|---|---|
@@ -706,11 +728,11 @@ SCD40 测量周期通常为约 5 秒；软件轮询为 2 秒，只有 `data_read
 - 两个环形缓冲区同时记录 CO2、温度 x10、湿度 x10。
 - 不持久化到 Flash，重启清零。
 - `seq` 累加值用于 UI 判断是否有新样本。
-- 日级缓冲第一次满 60 秒时，会先用现有 2 小时缓冲回填，避免 Web 曲线长期为空。
+- 两个窗口各写入一次首样本。UI 和 HTTP 通过 `env_hist_snapshot()` 分别复制最近 120 或 1440 条，锁外绘制和发送。
+- 设备端使用 LVGL XY 序列连线，最新值靠右，避免折线模式对缺失值做坐标乘法。
+- 日级数据以 `iv_s=60` 报告标称间隔，HTTP 批量分块，网络中断立即停止发送并释放快照。
 
-当前已知冲突：`env_hist.h` 和 `env_hist.c` 实际按 60 秒写入日级缓冲，但 Web `/api/envhist` 返回 `"iv_s":300`，前台图画布也按 5 分钟计算时间轴。因此浏览器时间轴和实际采样间隔不一致。本次只记录问题，不修改代码。
-
-当前历史数据没有保存每个样本的绝对时间戳，只保存采样序号和时间间隔；Web 图表用当前时间和固定 interval 反推横轴。
+每个样本记录采样时的开机秒数。读取快照时，设备计算每点距当前的秒数。时间标签优先使用设备当前已校准的时钟，在未校时时以浏览器请求开始时间估算；后者受端侧时钟偏差及网络延迟影响。记录之间使用实测秒差。
 
 ---
 
@@ -719,7 +741,7 @@ SCD40 测量周期通常为约 5 秒；软件轮询为 2 秒，只有 `data_read
 ### 13.1 STA
 
 - 配置优先级：NVS `webcfg/wifi_ssid`、`webcfg/wifi_pass`，缺失时使用 Kconfig 默认值。
-- `WIFI_EVENT_STA_DISCONNECTED` 后无限重连。
+- `WIFI_EVENT_STA_DISCONNECTED` 后清除连接位和旧 IP，再按原策略重连。
 - 当次开机已经连接过 WiFi 后再断线，只维持后台重连，不开启 SoftAP。
 - 连接成功强制 `WIFI_PS_NONE`，避免入站 TCP 被省电策略丢包。
 - WiFi task 配置在 core0。
@@ -752,7 +774,9 @@ STA 启动
      STA 连上后关闭 SoftAP
 ```
 
-SoftAP 默认访问地址是 `192.168.4.1`。`pg_apcfg` 可以手动关闭提示页，但热点会保留到 STA 配网成功。
+SNTP 支持 3 个地址，和 `init_sntp()` 的登记数量一致。STA 连上后若驱动拒绝关闭热点，保留热点状态并在主循环约每 10 秒重试。
+
+SoftAP 默认访问地址是 `192.168.4.1`。`pg_apcfg` 可以手动关闭提示页，但热点会保留到 STA 配网成功。手动关闭仅对当次热点有效，系统页在 STA 无地址且热点开启时显示热点管理地址。
 
 AP 启动前会检查 internal largest free block；小于 24 KB 时拒绝启动热点，避免闭源 WiFi 库内存分配失败崩溃。
 
@@ -886,27 +910,9 @@ homeassistant/sensor/<client_id>/state
 
 ### 15.3 设备动作触发器
 
-设备发布 8 个 `device_automation` discovery（真实设备槽位），组合为：
+设备列表由 Web 配置，默认 4 台，最多 6 台。首次载入旧列表沿用原顺序对应的内部标识，保存时一并持久化。新设备使用独立的九位数字标识。每台注册开和关两个触发器。`smartknob/action` 的载荷示例为 `dev1_on`、`dev4_off`。改名和排序保留原标识，改变类型、删除再添加时需要重新绑定。
 
-```text
-3 盏灯：bedroom_light / living_light / hall_light，动作 on / off
-卧室空调：bedroom_ac，动作 on / off
-```
-
-动作 topic：
-
-```text
-smartknob/action
-```
-
-载荷示例：
-
-```text
-bedroom_light_on
-bedroom_ac_off
-```
-
-触发器发现配置每 400 ms 发布一条，发送完成后停止定时器。重新连接时会重新发布；连接时还会对旧版占位触发器（light/ac/fan/washer × on/off/left/right）发空保留载荷让 HA 清除。
+`app_main` 每隔约 400 ms 调用 `mqtt_ha_discovery_step()`，先清理旧命名的触发器，再逐个发布当前设备的发现配置。重连后按新的会话重新处理。使用 `esp_mqtt_client_enqueue()` 交给 MQTT 客户端发送，入队成功不等同于 Broker 确认。设备减少后，旧编号的保留消息仍需在 Broker 端核查。
 
 ### 15.4 下行命令
 
@@ -937,11 +943,13 @@ smartknob/level/<key>                     整数绝对值（旋转类调节结�
 level 通道当前键：
 
 ```text
-bedroom_ac_temp  16..30（空调温度）
-bedroom_ac_fan   0..3（自动/低/中/高）
+devN_temp  16..30（空调温度）
+devN_fan   0..3（自动/低/中/高）
 ```
 
-结算发布规则：空调旋转调节时 UI 实时跟随，MQTT 在静止 250 ms 后只发布一次终值——惯性滑过若干档不会触发多次 HA 动作；切换温度/风速模式或退出控制视图前会强制 flush 未结算值。灯的开/关走 action 通道（边沿触发，电机两档位置即状态）。
+在屏幕上，点灯光开关或转动旋钮切换开关。空调只有右上角电源键会切换开关。点温度区或风速标题切换旋钮焦点，直接点风速档位会同时选择该档。调节时显示“调节中”，发布后等待状态回传。无温度回报时显示 --，未知风速不选中任何档位，列表与控制页分别显示连接、同步和可用性状态。返回列表时不重放未成功入队的操作。
+
+结算发布规则：空调旋转调节时 UI 实时跟随，MQTT 在静止 250 ms 后只发布一次终值——惯性滑过若干档不会触发多次 HA 动作；切换温度/风速模式或退出控制视图前会强制 flush 未结算值。灯的开/关走 action 通道（边沿触发，电机两档位置即状态）。MQTT 入队失败时提示失败、回退本次调节，离线不重放。电源、温度、风速独立等待确认，旋钮等待 6 秒，网页等待 9 秒。
 
 `mqtt_topic` 默认是 `knob`，可通过 NVS `webcfg/mqtt_topic` 覆盖；当前 Web 保存表单没有提供该字段。
 
@@ -949,7 +957,7 @@ bedroom_ac_fan   0..3（自动/低/中/高）
 
 - `mqtt_ha_init()` 以 `s_client` 判定是否已初始化，重复调用不会重复创建 client。
 - `mqtt_ha_reinit()` 在 mutex 下停止并销毁旧 client，再用 NVS 配置创建新 client。
-- publish 路径也用同一 mutex 避免 client 生命周期和发送并发。
+- 外部发布和发现共用生命周期锁。UI 等待此锁最多 10 ms，传感器和发现尝试立即取锁。MQTT 内部锁等待时间另计。重连发布的环境数据从 app_state 一次取齐。
 - MQTT task stack 设置为 4096，reconnect timeout 30 秒，network timeout 30 秒。
 
 ---
@@ -958,6 +966,10 @@ bedroom_ac_fan   0..3（自动/低/中/高）
 
 HTTP server 绑定 `0.0.0.0`，监听端口 80，STA 和 SoftAP 模式都可访问。HTTP task 栈 8192，发送和接收等待时间均放宽到 20 秒。
 
+管理台按概览、控制、家居、连接、系统分区。构建时 components/webcfg/pack.py 合并 index.html、style.css、app.js、export.js、glass.js 和 smartknob.yaml，压缩为 web_page.h，HTTP 直接发送 Flash 中的 gzip。无需外部字体或脚本。前台每 5 秒更新状态，概览约每分钟读取一次历史，切到后台暂停。支持 Excel 工作簿及 UTF-8 CSV。家居指令发出后临时加快状态查询。
+
+界面参考 [Apple HIG 的材质层次](https://developer.apple.com/design/human-interface-guidelines/materials) 与 [Fluent 2 布局规范](https://fluent2.microsoft.design/layout)。宽度大于 980 px 时顶部居中导航，较窄时同一组链接变为底部标签栏，内容区为底栏和安全区预留滚动空间。网页以雾白、浅灰蓝为底色。支持的浏览器按面板尺寸缓存半分辨率的 SVG 位移贴图，模拟圆角边缘折射。只处理背景，控件和文字不参与位移。系统页的“网页外观”可选跟随系统、液态玻璃、减少透明度。设置仅保存在当前浏览器的相应站点下，不写设备 NVS。设备端默认跟随系统，离线演示初始为液态玻璃。图表可触控或用左右键逐点查看，Home、End 跳到首尾，Esc 关闭提示。浏览器回归脚本同时生成 build/audit/web/preview.html，可用模拟数据离线查看。
+
 当前实际 URL：
 
 | URL | 方法 | 功能 |
@@ -965,13 +977,15 @@ HTTP server 绑定 `0.0.0.0`，监听端口 80，STA 和 SoftAP 模式都可访�
 | `/` | GET | 管理台 HTML |
 | `/status` | GET | 状态 JSON |
 | `/api/envhist` | GET | 24 小时历史，chunked JSON |
-| `/save` | POST | 保存 WiFi/MQTT 并重连 |
-| `/api/set` | POST | 电机、显示、LED、BLE HID 控制 |
+| `/save` | POST | 分表单保存。Wi-Fi、MQTT 保存后重连，家居列表更新时保持网络连接 |
+| `/api/set` | POST | 电机、显示、LED、BLE HID 和家居控制 |
 | `/ota` | POST | 上传固件到下一个 OTA 分区 |
 | `/restart` | POST | 重启 |
 | `/factory_reset` | POST | 清除 `webcfg` namespace 并重启 |
 
-旧基线中提到的 `/api/config` 和 `/api/factory` 当前不存在。
+管理服务只用于可信隔离网络。HTTP 管理接口尚无登录验证，OTA 尚未配置独立的签名验证策略。配置项 `WEBCFG_ENABLE` 控制是否启动服务。
+
+表单循环接收完整请求后先分字段，再逐项解码。Wi-Fi、MQTT 密码留空时保留原值。更换 MQTT 地址需重新输入密码或选中清除。状态接口不返回独立的 MQTT 密码字段，带用户信息的旧地址也不回填。
 
 ### 16.1 `/api/set`
 
@@ -986,7 +1000,24 @@ timeout
 led
 ble_disc
 hid
+home
 ```
+
+网页家居调用带 X-SmartKnob 请求头（值为 home），不能用它替代登录验证。value 为持久标识、类型（L 灯，A 空调）、命令和设备名称，以冒号分隔。后端按当前配置核对设备，只允许开关、设温、风速及只读测试。网页沿用实体旋钮的动作与调节主题，不再重复发布旧版名称通道。
+
+**添加和绑定**
+
+1. 将 HA 和旋钮连接到同一 MQTT 服务。在家居页点“管理设备”，添加灯或空调并保存。新列表写入 NVS，刷新旋钮家居页和 MQTT 发现。设备名称支持 18 字节。长名称在旋钮上滚动，缺字时按类型和当前列表序号显示，例如“空调 · 02”。网页会在编辑时提示，排序会改变序号，设备名称和 MQTT 标识不受此显示规则影响。
+2. 在对应卡片打开“绑定与测试”。填入 HA 实体 ID（如 light.bedroom），点“复制自动化”。在 HA 创建空白自动化，选择“以 YAML 编辑”并粘贴保存。如果浏览器禁止剪贴板写入，可以手动复制已选中的配置。
+3. 也可以在该窗口下载带设备名称的专属蓝图，放入 HA 配置目录下的 blueprints/automation/smartknob/，重载自动化后在蓝图中选取对应实体。两种方式任选其一。旧版单向自动化需要替换，避免重复触发。无需手填 MQTT 主题或设备序号。
+4. 点“测试连接”只查询状态。页面在 9 秒内检查这次请求的六位数字和新回报序号。普通心跳不能通过此测试。未连接时核实 Broker 和网络，待同步时检查 HA 自动化是否启用，不可用时核对 HA 实体。测试只证明消息往返。
+5. 在 HA 改灯光开关或空调设定，观察网页与旋钮，再反向控制。空调只支持 16–30 °C 的整数单目标温度、auto / low / medium / high 四种风速。不支持的值以未知处理。多个旋钮共用同一 Broker 时应留意旧版默认主题冲突。
+
+**回传协议**
+
+同一个设备的命令、状态和测试使用同一个内部标识 N。HA 在状态或属性变化、启动、每 30 秒及查询时发布 smartknob/state/devN，载荷为 开关|目标温度|风速|测试编号，QoS 1，不保留。-1 表示该项不可用，0 表示没有测试编号。ESP 丢弃保留消息及分片、非法值和未配置设备的消息。重连时清空缓存，75 秒无更新转为未同步。本地控制等待回传，接收状态不会再发出相同控制。列表变更后重建实体旋钮的家居页。HA 的实体报告不能证明实体家电的物理状态。
+
+参考 [HA 蓝图](https://www.home-assistant.io/docs/blueprint/schema/)、[MQTT 触发器](https://www.home-assistant.io/triggers/mqtt/) 和 [空调动作](https://www.home-assistant.io/integrations/climate/)。
 
 `hid` 的 value：
 
@@ -1008,17 +1039,20 @@ scr_dn
 ```text
 iv_s
 n
+epoch_s  设备当前 Unix 秒，未校时为 0
+age_s[]  每条样本的实际年龄（秒）
 co2[]
 temp[]   x10
 rh[]     x10
 ```
 
-当前 `iv_s` 返回 300，但实际日级缓冲采样间隔是 60 秒，见第 12.3 节。
+`iv_s` 由 ENV_DAY_MS 换算，当前为 60 秒。Web 的 1/6/24 小时筛选依据实测年龄，超过 90 秒的缺口断开绘图。XLSX 与 CSV 导出同一窗口，时间采用浏览器本地时区，显示到秒。XLSX 时间列为日期数值，可排序筛选。
 
 ### 16.3 OTA
 
+- 页面预检 .bin 扩展名、尺寸、镜像与应用描述符标记、ESP32-S3 芯片编号和 SmartKnob 项目名。预检不能验证板型和来源，也不能阻止绕开页面直接上传。
 - 目标为 `esp_ota_get_next_update_partition(NULL)`。
-- 最大接收大小 0x300000，即 3 MB。
+- 最大接收大小由目标分区的 size 决定，本项目为 0x300000 字节。
 - 写入完成后调用 `esp_ota_set_boot_partition()`。
 - 成功后约 1 秒重启。
 - 分区表包含 `otadata` 和 3 个 3 MB 应用分区。
@@ -1058,6 +1092,7 @@ BLE bonds   NimBLE 配对
 | `webcfg` | `mqtt_user` | str | MQTT 用户名 | 是 |
 | `webcfg` | `mqtt_pass` | str | MQTT 密码 | 是 |
 | `webcfg` | `mqtt_topic` | str | HA 控制 topic 前缀；代码读取，Web 保存表单当前不写 | 是 |
+| `webcfg` | `hass_devices` | str | 每行名称、类型、持久标识 | 是 |
 | `webcfg` | `brightness` | i32 | 屏幕亮度 10..100 | 是 |
 | `webcfg` | `timeout` | i32 | 熄屏分钟 0..30，0=常亮 | 是 |
 | NimBLE 管理 | 由协议栈管理 | - | BLE pairing/bond | 否，使用 `blehid_unpair_all()` |
@@ -1073,7 +1108,7 @@ NVS 全盘擦除只有启动时 `ESP_ERR_NVS_NO_FREE_PAGES` / `ESP_ERR_NVS_NEW_V
 | `app_main` | 0 | 系统默认 | 3584 | 初始化和启动编排 |
 | `motor` | 1 | 2 | 4096 | 唯一访问 BLDCMotor/FOC |
 | `LVGL` | 0 | 8 | 6144 | LVGL timer、渲染、页面、Input 消费 |
-| `knob_input` | 0 | 1 | 2048 | 5 ms 轮询 Motor 快照 |
+| `knob_input` | 0 | 1 | 2048 | 5 ms 轮询 Motor 快照及 GPIO42 |
 | `scd40` | 0 | 3 | 4096 | SCD40 数据读取 |
 | NimBLE host | 0 | 协议栈默认 | 4096 | `CONFIG_BT_NIMBLE_PINNED_TO_CORE=0` |
 | WiFi task | 0 | 协议栈默认 | 协议栈配置 | `CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y` |
@@ -1087,7 +1122,7 @@ NVS 全盘擦除只有启动时 `ESP_ERR_NVS_NO_FREE_PAGES` / `ESP_ERR_NVS_NEW_V
 - MQTT callback、BLE callback 和实时任务不进行大 JSON 拼接或长时间等待。
 - LED RMT 发送使用 mutex 串行化，避免 WiFi、MQTT、UI、HTTP 并发调用。
 
-当前已知阻塞点：`pg_setting` 的 Motor 重新校准双击确认路径在 LVGL 回调中执行 `vTaskDelay(600 ms)` 后重启。该等待违反“UI 回调不做长阻塞”的约束，但本次文档同步不修改代码。
+亮度和熄屏编辑只接受电机就绪且模式匹配的旋转事件。背光预览与已保存亮度分离。取消时恢复最新生效值。保存前检测到同一项已在网页更改时回显最新值，等待再次操作。切换焦点取消待确认的清配对或重新校准。保存失败保留编辑页，允许重试或按压撤销。重校准由页面内连续两次点击确认，清除校准成功后使用 600 ms 的一次性 LVGL 定时器重启。BLE 媒体键仍有 8 ms 的按下与释放间隔，需在高负载实机上检查交互延迟。
 
 ---
 
@@ -1149,10 +1184,10 @@ powershell -File tools\build.ps1 build
 | 触摸方向 | 有四点校准和 Kconfig mirror/swap；待实机确认 |
 | BLE 配对 | 代码实现 NimBLE HID、绑定持久化、重连；待实机确认 |
 | S-Dial 音量/滚轮/媒体 | 页面和 HID 报文已实现；待实机确认 |
-| 菜单动画 | 代码实现三副本循环和宽度动画；待实机确认 |
-| Motor 闭环/力反馈 | FOC、12 模式和校准持久化已实现；待实机确认 |
+| 菜单动画 | 主菜单采用三副本循环、居中吸附、放大选中项标题并显示副标题。主机已测触摸滑动和首尾循环，待实机确认 |
+| Motor 闭环/力反馈 | FOC、13 模式和校准持久化已实现；待实机确认 |
 | WiFi/AP 回退 | 代码实现 90 秒回退和管理页；待实机确认 |
-| MQTT/HA Discovery | 3 个 sensor + 8 个 device_automation + level 通道已实现；待实机确认 |
+| MQTT/HA Discovery | 3 个 sensor + 每台设备 2 个 device_automation + level 通道已实现；待实机确认 |
 | Web/OTA | HTTP API、chunked history 和 OTA 分区已实现；待实机确认 |
 | LED | 代码实现状态灯和互斥保护；待实机确认 |
 | 长时间稳定性 | 无当前版本连续运行报告；待实机确认 |
@@ -1181,10 +1216,10 @@ powershell -File tools\build.ps1 build
 18. `motor_get_angle_offset_deg()` 是档内偏角（恒可能非 0），不是越界距离；越界判定必须同时看位置是否停在边界档与偏移方向是否朝界外（见 BUG-022）。
 19. 旋转类调节（温度/风速）走 level 通道结算发布（静止 250 ms 发一次绝对值），禁止按档连发 ±1 事件（惯性滑档会造成 HA 连跳，见 BUG-021 之后的结算发布改造）。
 20. BLE HID 报文一律为纯数据，不得带 Report ID 前缀 —— Windows BLE HID 按 characteristic 的 Report Reference 匹配，前缀会污染数据位（旋转单方向/上一首变下一首/点击变滚动，见 BUG-024）。改 HID 协议前必须重读 §14.2。
-21. 以 `LV_EVENT_ALL` 注册的页面回调必须在入口拦截 `LV_EVENT_DELETE`（页面销毁广播，此时 p->data 已释放）；`pm_delete_page` 的固定顺序是先删对象树后释放数据，DELETE 期间数据有效但也不得执行业务操作（见 BUG-025）。
+21. 以 `LV_EVENT_ALL` 注册的页面回调必须在入口拦截 `LV_EVENT_DELETE`（页面销毁广播，此时 p->data 尚未释放）；`pm_delete_page` 的固定顺序是先删对象树后释放数据，DELETE 期间数据有效但也不得执行业务操作（见 BUG-025）。
 22. "电机档位即值"的页面（HASS 空调、设置编辑等）读 `motor_get_position()` 后必须按该模式量程钳制 —— 端点制动拉回前位置会短暂越界，直接采用会写非法值（见 BUG-026）。
-23. esp_timer 回调内访问可被其它任务销毁的共享资源（如 MQTT client）必须 try-take 锁，拿不到即跳过本轮，不得阻塞等待（见 BUG-027）。
-24. 安全命令（急停等）不得排在命令队列 FIFO 尾部，应插队发送（见 BUG-027）。
+23. esp_timer 回调内访问可被其它任务销毁的共享资源（如 MQTT client）必须 try-take 锁，拿不到即跳过本轮，不得阻塞等待（见 BUG-029）。
+24. 暂停力反馈须独立于普通队列，旧的模式命令不能覆盖新的停机请求（见 BUG-027）。
 25. 传感器"60 秒自愈"计数必须同时覆盖正常未就绪路径与总线/CRC 错误路径（见 BUG-028）。
 
 ---
@@ -1201,5 +1236,4 @@ powershell -File tools\build.ps1 build
 6. `README.md` 已重写为开源版本（CUR-006 已解决）；`docs/` 两份文档与代码同步。
 7. BLE HID Surface Dial 的 Windows 实测回归已有阶段性实机反馈：旋转、上一首/
    下一首、切歌模式已验证可用；播放暂停与长按系统菜单需继续实测。
-8. 已记录不修的低危项见 docs/BUGS.md BUG-037（env_hist 单写多读、display 熄屏
-   双任务竞态——均有自愈或影响有限）。
+8. 环境历史已改用加锁快照。屏幕熄屏与用户活动的并发边界仍需验证，见 BUG-037。
